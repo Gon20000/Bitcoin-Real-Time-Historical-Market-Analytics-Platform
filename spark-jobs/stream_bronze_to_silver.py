@@ -119,10 +119,25 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
 
     validation_filter = (
         F.col("open_time").isNotNull()
+        & F.col("open_price").isNotNull()
         & (F.col("open_price") > 0)
+        & F.col("high_price").isNotNull()
+        & (F.col("high_price") > 0)
+        & F.col("low_price").isNotNull()
+        & (F.col("low_price") > 0)
+        & F.col("close_price").isNotNull()
         & (F.col("close_price") > 0)
         & (F.col("high_price") >= F.col("low_price"))
+        & F.col("base_asset_volume").isNotNull()
         & (F.col("base_asset_volume") >= 0)
+        & F.col("quote_asset_volume").isNotNull()
+        & (F.col("quote_asset_volume") >= 0)
+        & F.col("number_of_trades").isNotNull()
+        & (F.col("number_of_trades") >= 0)
+        & F.col("taker_buy_base_asset_volume").isNotNull()
+        & (F.col("taker_buy_base_asset_volume") >= 0)
+        & F.col("taker_buy_quote_asset_volume").isNotNull()
+        & (F.col("taker_buy_quote_asset_volume") >= 0)
     )
 
     final_columns = [
