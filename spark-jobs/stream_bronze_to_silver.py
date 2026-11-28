@@ -114,6 +114,7 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
     validation_filter = (
         F.col("open_time").isNotNull()
         & F.col("close_time").isNotNull()
+        & (F.col("close_time") >= F.col("open_time"))
         & F.col("open_price").isNotNull()
         & (F.col("open_price") > 0)
         & F.col("high_price").isNotNull()
@@ -179,7 +180,8 @@ def transform_kafka_to_silver(kafka_df: DataFrame) -> DataFrame:
 def merge_into_silver(batch_df: DataFrame, batch_id: int) -> None:
     candles = batch_df.dropDuplicates(["open_time"]).persist()
     try:
-        if candles.isEmpty():
+        partitions = candles.select("year", "month").distinct().collect()
+        if not partitions:
             return
 
         spark = candles.sparkSession
@@ -192,7 +194,6 @@ def merge_into_silver(batch_df: DataFrame, batch_id: int) -> None:
                 .save(DEFAULT_OUTPUT_DIR)
             )
 
-        partitions = candles.select("year", "month").distinct().collect()
         partition_predicates = " OR ".join(
             f"(target.year = {int(row.year)} AND target.month = {int(row.month)})"
             for row in partitions
@@ -210,12 +211,16 @@ def merge_into_silver(batch_df: DataFrame, batch_id: int) -> None:
                     .whenNotMatchedInsertAll()
                     .execute()
                 )
+                logger.info(
+                    "Merged streaming micro-batch %s across %s partition(s).",
+                    batch_id,
+                    len(partitions),
+                )
                 return
             except Exception as exc:
                 if (
-                    "Concurrent" in type(exc).__name__
-                    and attempt < MERGE_MAX_RETRIES
-                ):
+                    "Concurrent" in type(exc).__name__ or "Concurrent" in str(exc)
+                ) and attempt < MERGE_MAX_RETRIES:
                     logger.warning(
                         "Delta concurrent write conflict on batch %s (attempt %s/%s); retrying...",
                         batch_id,
@@ -230,6 +235,10 @@ def merge_into_silver(batch_df: DataFrame, batch_id: int) -> None:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    )
     spark = get_spark_session()
     try:
         spark.sparkContext.setLogLevel("WARN")
