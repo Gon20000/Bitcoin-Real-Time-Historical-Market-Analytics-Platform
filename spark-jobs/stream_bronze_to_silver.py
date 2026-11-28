@@ -1,7 +1,13 @@
+import logging
 import os
-from pyspark.sql import DataFrame, SparkSession
+import time
+
+from delta.tables import DeltaTable
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+
+logger = logging.getLogger(__name__)
 
 KLINE_FIELDS = {
     "t": "open_time",
@@ -39,6 +45,8 @@ CHECKPOINT_DIR = os.getenv(
     "CHECKPOINT_DIR", "/opt/spark/checkpoints/streaming_silver_merge"
 )
 
+MERGE_MAX_RETRIES = 3
+
 
 def get_spark_session() -> SparkSession:
     return (
@@ -49,12 +57,23 @@ def get_spark_session() -> SparkSession:
             "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
         .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.caseSensitive", "true")
         .config(
             "spark.sql.shuffle.partitions",
             os.getenv("SPARK_SHUFFLE_PARTITIONS", "8"),
         )
         .config("spark.databricks.delta.optimizeWrite.enabled", "true")
+        .config("spark.databricks.delta.autoCompact.enabled", "true")
         .getOrCreate()
+    )
+
+
+def _to_epoch_seconds(col_name: str) -> Column:
+    col = F.col(col_name)
+    return (
+        F.when(col >= 100_000_000_000_000, F.expr(f"{col_name} DIV 1000000"))
+        .when(col >= 100_000_000_000, F.expr(f"{col_name} DIV 1000"))
+        .otherwise(col)
     )
 
 
@@ -62,35 +81,10 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
     decimal_type = T.DecimalType(18, 8)
 
     cleaned_df = (
-        raw_df.withColumn(
-            "open_time_sec",
-            F.when(
-                F.col("open_time") >= 100_000_000_000_000,
-                F.expr("open_time DIV 1000000"),
-            )
-            .when(
-                F.col("open_time") >= 100_000_000_000,
-                F.expr("open_time DIV 1000"),
-            )
-            .otherwise(F.col("open_time")),
-        )
-        .withColumn(
-            "close_time_sec",
-            F.when(
-                F.col("close_time") >= 100_000_000_000_000,
-                F.expr("close_time DIV 1000000"),
-            )
-            .when(
-                F.col("close_time") >= 100_000_000_000,
-                F.expr("close_time DIV 1000"),
-            )
-            .otherwise(F.col("close_time")),
-        )
-        .withColumn("open_time", F.to_timestamp(F.from_unixtime("open_time_sec")))
-        .withColumn(
-            "close_time",
-            F.to_timestamp(F.from_unixtime(F.col("close_time_sec") + 1)),
-        )
+        raw_df.withColumn("open_time_sec", _to_epoch_seconds("open_time"))
+        .withColumn("close_time_sec", _to_epoch_seconds("close_time"))
+        .withColumn("open_time", F.timestamp_seconds("open_time_sec"))
+        .withColumn("close_time", F.timestamp_seconds(F.col("close_time_sec") + 1))
     )
 
     silver_df = (
@@ -119,6 +113,7 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
 
     validation_filter = (
         F.col("open_time").isNotNull()
+        & F.col("close_time").isNotNull()
         & F.col("open_price").isNotNull()
         & (F.col("open_price") > 0)
         & F.col("high_price").isNotNull()
@@ -127,6 +122,8 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
         & (F.col("low_price") > 0)
         & F.col("close_price").isNotNull()
         & (F.col("close_price") > 0)
+        & (F.col("high_price") >= F.greatest(F.col("open_price"), F.col("close_price")))
+        & (F.col("low_price") <= F.least(F.col("open_price"), F.col("close_price")))
         & (F.col("high_price") >= F.col("low_price"))
         & F.col("base_asset_volume").isNotNull()
         & (F.col("base_asset_volume") >= 0)
@@ -136,8 +133,10 @@ def normalize_to_silver(raw_df: DataFrame) -> DataFrame:
         & (F.col("number_of_trades") >= 0)
         & F.col("taker_buy_base_asset_volume").isNotNull()
         & (F.col("taker_buy_base_asset_volume") >= 0)
+        & (F.col("taker_buy_base_asset_volume") <= F.col("base_asset_volume"))
         & F.col("taker_buy_quote_asset_volume").isNotNull()
         & (F.col("taker_buy_quote_asset_volume") >= 0)
+        & (F.col("taker_buy_quote_asset_volume") <= F.col("quote_asset_volume"))
     )
 
     final_columns = [
@@ -177,38 +176,62 @@ def transform_kafka_to_silver(kafka_df: DataFrame) -> DataFrame:
     return normalize_to_silver(raw_df)
 
 
-def merge_into_silver(batch_df: DataFrame, _batch_id: int) -> None:
-    candles = batch_df.dropDuplicates(["open_time"])
-    (
-        candles.limit(0)
-        .write.format("delta")
-        .mode("ignore")
-        .partitionBy("year", "month")
-        .save(DEFAULT_OUTPUT_DIR)
-    )
-
-    spark = candles.sparkSession
-    output_path = DEFAULT_OUTPUT_DIR.replace("`", "``")
-    candles.createOrReplaceTempView("streaming_silver_candles")
+def merge_into_silver(batch_df: DataFrame, batch_id: int) -> None:
+    candles = batch_df.dropDuplicates(["open_time"]).persist()
     try:
-        spark.sql(
-            f"""
-            MERGE INTO delta.`{output_path}` AS target
-            USING streaming_silver_candles AS source
-            ON target.year = source.year
-                AND target.month = source.month
-                AND target.open_time = source.open_time
-            WHEN NOT MATCHED THEN INSERT *
-            """
+        if candles.isEmpty():
+            return
+
+        spark = candles.sparkSession
+        if not DeltaTable.isDeltaTable(spark, DEFAULT_OUTPUT_DIR):
+            (
+                candles.limit(0)
+                .write.format("delta")
+                .mode("ignore")
+                .partitionBy("year", "month")
+                .save(DEFAULT_OUTPUT_DIR)
+            )
+
+        partitions = candles.select("year", "month").distinct().collect()
+        partition_predicates = " OR ".join(
+            f"(target.year = {int(row.year)} AND target.month = {int(row.month)})"
+            for row in partitions
         )
+        merge_condition = (
+            f"({partition_predicates}) AND target.open_time = source.open_time"
+        )
+
+        for attempt in range(1, MERGE_MAX_RETRIES + 1):
+            try:
+                target_table = DeltaTable.forPath(spark, DEFAULT_OUTPUT_DIR)
+                (
+                    target_table.alias("target")
+                    .merge(candles.alias("source"), merge_condition)
+                    .whenNotMatchedInsertAll()
+                    .execute()
+                )
+                return
+            except Exception as exc:
+                if (
+                    "Concurrent" in type(exc).__name__
+                    and attempt < MERGE_MAX_RETRIES
+                ):
+                    logger.warning(
+                        "Delta concurrent write conflict on batch %s (attempt %s/%s); retrying...",
+                        batch_id,
+                        attempt,
+                        MERGE_MAX_RETRIES,
+                    )
+                    time.sleep(attempt)
+                    continue
+                raise
     finally:
-        spark.catalog.dropTempView("streaming_silver_candles")
+        candles.unpersist()
 
 
 def main() -> None:
     spark = get_spark_session()
     try:
-        spark.conf.set("spark.sql.caseSensitive", "true")
         spark.sparkContext.setLogLevel("WARN")
 
         kafka_df = (
@@ -221,13 +244,18 @@ def main() -> None:
                 "subscribe", os.getenv("KAFKA_TOPIC", "prod.binance.btc_usdt_1s.v1")
             )
             .option("startingOffsets", "earliest")
+            .option("failOnDataLoss", "false")
+            .option(
+                "maxOffsetsPerTrigger",
+                os.getenv("KAFKA_MAX_OFFSETS_PER_TRIGGER", "50000"),
+            )
             .load()
         )
         query = (
             transform_kafka_to_silver(kafka_df)
             .writeStream.outputMode("append")
             .foreachBatch(merge_into_silver)
-            .trigger(processingTime="10 seconds")
+            .trigger(processingTime=os.getenv("STREAM_TRIGGER_INTERVAL", "30 seconds"))
             .option("checkpointLocation", CHECKPOINT_DIR)
             .start()
         )
