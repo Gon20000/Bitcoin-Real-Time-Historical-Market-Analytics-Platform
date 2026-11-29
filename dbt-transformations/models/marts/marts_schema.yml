@@ -3,8 +3,6 @@ version: 2
 models:
   - name: dim_date
     description: "Calendar date dimension supporting UTC and Egyptian local time analysis"
-    time_spine:
-      standard_granularity_column: calendar_date
     columns:
       - name: date_key
         description: "Primary surrogate key (YYYYMMDD)"
@@ -119,4 +117,13 @@ models:
 
       - name: realized_volatility_60s
         tests:
+          - not_null
+
+  - name: metricflow_time_spine
+    description: "Daily time spine required by dbt MetricFlow (dbt <= 1.8 convention)"
+    columns:
+      - name: date_day
+        description: "Continuous daily calendar date"
+        tests:
+          - unique
           - not_null

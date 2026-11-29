@@ -2,8 +2,9 @@
     config(
         materialized='incremental',
         schema='gold',
-        unique_key='fact_key',
+        unique_key=['fact_key', 'date_utc_key'],
         incremental_strategy='merge',
+        properties={'partitioned_by': "ARRAY['date_utc_key']"},
         on_schema_change='append_new_columns'
     )
 }}
@@ -12,9 +13,12 @@ WITH stg AS (
     SELECT *
     FROM {{ ref('stg_binance_klines_1s') }}
     {% if is_incremental() %}
-    -- Lookback buffer of 600 seconds derived from existing fact_key watermark in {{ this }}
+    -- Lookback buffer of 700 seconds derived from existing fact_key watermark in {{ this }}
     WHERE open_time >= (
-        SELECT DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '600' SECOND
+        SELECT COALESCE(
+            DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '700' SECOND,
+            TIMESTAMP '1970-01-01 00:00:00'
+        )
         FROM {{ this }}
     )
     {% endif %}
@@ -175,7 +179,10 @@ INNER JOIN {{ ref('dim_market_regime') }} dmr
 {% if is_incremental() %}
 -- Refresh the 300-second warm-up boundary and insert all new records derived from fact_key watermark
 WHERE f.open_time >= (
-    SELECT DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '300' SECOND
+    SELECT COALESCE(
+        DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '300' SECOND,
+        TIMESTAMP '1970-01-01 00:00:00'
+    )
     FROM {{ this }}
 )
 {% endif %}
