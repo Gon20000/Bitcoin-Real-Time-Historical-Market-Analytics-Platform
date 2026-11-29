@@ -88,7 +88,7 @@ def _verify_existing_zip(file_path: Path, expected_hash: str) -> None:
             sha256.update(chunk)
 
     if sha256.hexdigest().lower() != expected_hash:
-        file_path.unlink()
+        file_path.unlink(missing_ok=True)
         raise ValueError(f"Checksum mismatch: {file_path.name}")
 
     logger.info("Checksum verified for existing ZIP: %s", file_path.name)
@@ -112,8 +112,7 @@ def _download_verified_zip(url: str, file_path: Path, expected_hash: str) -> Non
         temp_path.replace(file_path)
         logger.info("Downloaded and verified: %s", file_path.name)
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
 
 
 def _extract_verified_csv(file_path: Path, csv_file: Path, csv_filename: str) -> None:
@@ -195,8 +194,7 @@ def _extract_verified_csv(file_path: Path, csv_file: Path, csv_filename: str) ->
 
             temp_csv_file.replace(csv_file)
     finally:
-        if temp_csv_file.exists():
-            temp_csv_file.unlink()
+        temp_csv_file.unlink(missing_ok=True)
 
     logger.info("Extraction completed: %s", csv_filename)
 
@@ -209,7 +207,7 @@ def _cleanup_superseded_daily_csvs(csv_filename: str) -> None:
 
     month_prefix = f"{SYMBOL}-{INTERVAL}-{match.group(1)}-"
     for daily_csv in DATA_DIR.glob(f"{month_prefix}*.csv"):
-        daily_csv.unlink()
+        daily_csv.unlink(missing_ok=True)
         logger.info("Removed superseded daily CSV: %s", daily_csv.name)
 
 
@@ -221,11 +219,11 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
     file_path = DATA_DIR / filename
     csv_file = DATA_DIR / csv_filename
 
-    if csv_file.exists():
+    if csv_file.exists() and csv_file.stat().st_size > 0:
         logger.info("Already extracted: %s", csv_filename)
 
         if file_path.exists():
-            file_path.unlink()
+            file_path.unlink(missing_ok=True)
             logger.info("Deleted ZIP: %s", filename)
 
         _cleanup_superseded_daily_csvs(csv_filename)
@@ -240,7 +238,7 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
 
     _extract_verified_csv(file_path, csv_file, csv_filename)
 
-    file_path.unlink()
+    file_path.unlink(missing_ok=True)
     logger.info("Deleted ZIP: %s", filename)
 
     _cleanup_superseded_daily_csvs(csv_filename)
@@ -268,6 +266,20 @@ def _append_daily_files(
         )
 
         current_day = current_day.add(days=1)
+
+
+def _needs_processing(csv_filename: str) -> bool:
+    """Return True if the CSV is missing/empty or has superseded daily CSVs."""
+    csv_file = DATA_DIR / csv_filename
+    if not (csv_file.exists() and csv_file.stat().st_size > 0):
+        return True
+
+    match = MONTHLY_CSV_PATTERN.match(csv_filename)
+    if match:
+        month_prefix = f"{SYMBOL}-{INTERVAL}-{match.group(1)}-"
+        return any(DATA_DIR.glob(f"{month_prefix}*.csv"))
+
+    return False
 
 
 def generate_file_list() -> list[dict[str, str]]:
@@ -341,9 +353,12 @@ def generate_file_list() -> list[dict[str, str]]:
     daily_end = min(end_date, yesterday)
     _append_daily_files(files, daily_start, daily_end)
 
-    logger.info("Total files to process: %s", len(files))
+    pending_files = [
+        item for item in files if _needs_processing(item["csv_filename"])
+    ]
+    logger.info("Total files to process: %s", len(pending_files))
 
-    return files
+    return pending_files
 
 
 with DAG(
