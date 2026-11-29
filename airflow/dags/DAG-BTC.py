@@ -268,10 +268,13 @@ def _append_daily_files(
         current_day = current_day.add(days=1)
 
 
-def _needs_processing(csv_filename: str) -> bool:
-    """Return True if the CSV is missing/empty or has superseded daily CSVs."""
+def _needs_processing(filename: str, csv_filename: str) -> bool:
+    """Return True if CSV is missing/empty, ZIP is orphaned, or dailies exist."""
     csv_file = DATA_DIR / csv_filename
     if not (csv_file.exists() and csv_file.stat().st_size > 0):
+        return True
+
+    if (DATA_DIR / filename).exists():
         return True
 
     match = MONTHLY_CSV_PATTERN.match(csv_filename)
@@ -354,7 +357,9 @@ def generate_file_list() -> list[dict[str, str]]:
     _append_daily_files(files, daily_start, daily_end)
 
     pending_files = [
-        item for item in files if _needs_processing(item["csv_filename"])
+        item
+        for item in files
+        if _needs_processing(item["filename"], item["csv_filename"])
     ]
     logger.info("Total files to process: %s", len(pending_files))
 
