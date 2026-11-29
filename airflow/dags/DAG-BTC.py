@@ -30,7 +30,7 @@ DAILY_URL = f"https://data.binance.vision/data/spot/daily/klines/{SYMBOL}/{INTER
 CHUNK_SIZE = 1024 * 1024
 LOG_INTERVAL = 100 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 20 * 1024**3  # 20 GB
-MONTH_BOUNDARY_GRACE_DAYS = 5
+MONTH_BOUNDARY_GRACE_DAYS = 10
 
 CHECKSUM_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 MONTHLY_CSV_PATTERN = re.compile(
@@ -57,7 +57,7 @@ def _fetch_expected_checksum(checksum_url: str) -> str:
     validate_binance_url(checksum_url)
 
     with urlopen(checksum_url, timeout=60) as response:
-        parts = response.read().decode("utf-8").split()
+        parts = response.read(1024).decode("utf-8").split()
 
     if not parts or not CHECKSUM_PATTERN.match(parts[0]):
         raise ValueError(f"Invalid checksum response from {checksum_url}")
