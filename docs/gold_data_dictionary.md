@@ -14,6 +14,7 @@ The Gold Layer is the business-level data representation, structured to support 
 | date_key         | INT           | Surrogate key uniquely identifying each date record in the dimension table (e.g., 20240101).  |
 | calendar_date    | DATE          | The calendar date, formatted as YYYY-MM-DD (e.g., 2024-01-01).                                |
 | day_of_week      | INT           | The numeric day of the week (e.g., 1 for Monday, 7 for Sunday).                               |
+| day_name         | NVARCHAR(50)  | The full name of the weekday (e.g., 'Monday', 'Sunday').                                      |
 | day_of_month     | INT           | The day of the month as an integer value (e.g., 15).                                          |
 | month_of_year    | INT           | The month of the year as a numeric value (e.g., 12).                                          |
 | month_name       | NVARCHAR(50)  | The full name of the calendar month (e.g., 'January', 'December').                            |
@@ -53,8 +54,8 @@ The Gold Layer is the business-level data representation, structured to support 
 
 ---
 
-### 4. **fact_btc_klines_1s**
-- **Purpose:** Stores 1-second grain transactional and analytical candlestick metrics for Bitcoin market analysis.
+### 4. **fct_btc_klines_1s**
+- **Purpose:** Stores 1-second grain transactional and analytical candlestick metrics for Bitcoin market analysis (Delta Lake incremental model merged on `fact_key` and partitioned monthly by `year_month`).
 - **Columns:**
 
 | Column Name                     | Data Type        | Description                                                                                   |
@@ -82,3 +83,14 @@ The Gold Layer is the business-level data representation, structured to support 
 | buy_sell_imbalance              | DECIMAL(18, 8)   | The order flow imbalance ratio between taker buy and taker sell volumes (e.g., 0.17241379).   |
 | rsi_14_sec                      | DECIMAL(18, 8)   | The Relative Strength Index calculated over a 14-second rolling window (e.g., 58.45000000).   |
 | realized_volatility_60s         | DECIMAL(18, 8)   | The rolling realized volatility of 1-second log returns over 60 seconds (e.g., 0.00421000).   |
+| year_month                      | INT              | Monthly Delta Lake partition key in YYYYMM format derived from UTC open_time (e.g., 202611).  |
+
+---
+
+### 5. **metricflow_time_spine**
+- **Purpose:** Continuous daily time spine materialized from `dim_date` for dbt MetricFlow (`dbt-core <= 1.8` convention).
+- **Columns:**
+
+| Column Name | Data Type | Description                                                      |
+|-------------|-----------|------------------------------------------------------------------|
+| date_day    | DATE      | Continuous daily calendar date (e.g., 2024-01-01).               |

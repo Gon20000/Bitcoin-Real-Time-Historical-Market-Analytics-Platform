@@ -56,8 +56,10 @@ models:
       - name: fact_key
         description: "Surrogate key uniquely identifying each 1-second candle"
         tests:
-          - unique
           - not_null
+          - unique:
+              config:
+                tags: ['full_scan']
 
       - name: date_utc_key
         description: "Foreign key to dim_date (UTC)"
@@ -66,6 +68,8 @@ models:
           - relationships:
               to: ref('dim_date')
               field: date_key
+              config:
+                tags: ['full_scan']
 
       - name: date_eg_key
         description: "Foreign key to dim_date (Cairo local time)"
@@ -74,6 +78,8 @@ models:
           - relationships:
               to: ref('dim_date')
               field: date_key
+              config:
+                tags: ['full_scan']
 
       - name: time_utc_key
         description: "Foreign key to dim_time (UTC)"
@@ -82,6 +88,8 @@ models:
           - relationships:
               to: ref('dim_time')
               field: time_key
+              config:
+                tags: ['full_scan']
 
       - name: time_eg_key
         description: "Foreign key to dim_time (Cairo local time)"
@@ -90,6 +98,8 @@ models:
           - relationships:
               to: ref('dim_time')
               field: time_key
+              config:
+                tags: ['full_scan']
 
       - name: market_regime_key
         description: "Foreign key to dim_market_regime"
@@ -98,12 +108,22 @@ models:
           - relationships:
               to: ref('dim_market_regime')
               field: market_regime_key
+              config:
+                tags: ['full_scan']
 
       - name: open
         tests:
           - not_null
 
       - name: close
+        tests:
+          - not_null
+
+      - name: high
+        tests:
+          - not_null
+
+      - name: low
         tests:
           - not_null
 

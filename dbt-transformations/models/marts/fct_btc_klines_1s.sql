@@ -1,28 +1,49 @@
+-- Partitioning by month improves performance drastically
 {{
     config(
         materialized='incremental',
         schema='gold',
-        unique_key=['fact_key', 'date_utc_key'],
+        unique_key='fact_key',
         incremental_strategy='merge',
-        properties={'partitioned_by': "ARRAY['date_utc_key']"},
-        on_schema_change='append_new_columns'
+        on_schema_change='append_new_columns',
+        properties={
+            "partitioned_by": "ARRAY['year_month']"
+        },
+        incremental_predicates=[
+            "DBT_INTERNAL_DEST.year_month >= CAST(DATE_FORMAT(CURRENT_DATE - INTERVAL '30' DAY, '%Y%m') AS INTEGER)"
+        ]
     )
 }}
 
+{% if is_incremental() %}
+WITH watermark AS (
+    SELECT COALESCE(
+        DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s'),
+        TIMESTAMP '1970-01-01 00:00:00'
+    ) AS max_open_time
+    FROM {{ this }}
+),
+
+stg AS (
+    -- Lookback buffer of 700 seconds derived from existing fact_key watermark in {{ this }}
+    SELECT s.*
+    FROM {{ ref('stg_binance_klines_1s') }} s
+    CROSS JOIN watermark w
+    WHERE s.open_time >= w.max_open_time - INTERVAL '700' SECOND
+      AND (
+          s.year > CAST(YEAR(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+          OR (
+              s.year = CAST(YEAR(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+              AND s.month >= CAST(MONTH(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+          )
+      )
+),
+{% else %}
 WITH stg AS (
     SELECT *
     FROM {{ ref('stg_binance_klines_1s') }}
-    {% if is_incremental() %}
-    -- Lookback buffer of 700 seconds derived from existing fact_key watermark in {{ this }}
-    WHERE open_time >= (
-        SELECT COALESCE(
-            DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '700' SECOND,
-            TIMESTAMP '1970-01-01 00:00:00'
-        )
-        FROM {{ this }}
-    )
-    {% endif %}
 ),
+{% endif %}
 
 base_metrics AS (
     SELECT
@@ -167,7 +188,8 @@ SELECT
     f.avg_trade_size,
     f.buy_sell_imbalance,
     f.rsi_14_sec,
-    f.realized_volatility_60s
+    f.realized_volatility_60s,
+    CAST(DATE_FORMAT(f.open_time, '%Y%m') AS INTEGER) AS year_month
 FROM regime_categories f
 INNER JOIN {{ ref('dim_market_regime') }} dmr
     ON dmr.rsi_regime = f.rsi_regime
@@ -178,11 +200,6 @@ INNER JOIN {{ ref('dim_market_regime') }} dmr
    AND dmr.extreme_wick_flag = f.extreme_wick_flag
 {% if is_incremental() %}
 -- Refresh the 300-second warm-up boundary and insert all new records derived from fact_key watermark
-WHERE f.open_time >= (
-    SELECT COALESCE(
-        DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s') - INTERVAL '300' SECOND,
-        TIMESTAMP '1970-01-01 00:00:00'
-    )
-    FROM {{ this }}
-)
+CROSS JOIN watermark w
+WHERE f.open_time >= w.max_open_time - INTERVAL '300' SECOND
 {% endif %}

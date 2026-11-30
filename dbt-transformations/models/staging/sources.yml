@@ -33,3 +33,9 @@ sources:
             description: "Taker buy volume in USDT"
           - name: is_candle_closed
             description: "Boolean indicating closed 1s candle"
+            tests:
+              - not_null
+          - name: year
+            description: "UTC partition year derived from open_time"
+          - name: month
+            description: "UTC partition month (1-12) derived from open_time"

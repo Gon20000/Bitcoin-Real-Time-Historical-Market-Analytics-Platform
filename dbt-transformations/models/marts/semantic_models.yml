@@ -35,6 +35,8 @@ semantic_models:
         type: time
         expr: DATE_PARSE(CAST(fact_key AS VARCHAR), '%Y%m%d%H%i%s')
         type_params:
+          # Can't be less than that on this old version of dbt semantic model,
+          # but we can still use it for aggregations at the second level
           time_granularity: day
 
     measures:
