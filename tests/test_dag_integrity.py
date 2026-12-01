@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DAGS_DIR = REPO_ROOT / "airflow" / "dags"
+
 
 def test_airflow_dag_syntax():
     """Verify that all Python DAG files parse as valid Python AST without syntax errors."""
-    dags_dir = Path("airflow/dags")
-    dag_files = list(dags_dir.glob("*.py"))
+    dag_files = list(DAGS_DIR.glob("*.py"))
     assert len(dag_files) > 0, "No DAG files discovered in airflow/dags"
 
     for dag_file in dag_files:
@@ -20,7 +22,7 @@ def test_airflow_dag_syntax():
 
 def test_airflow_dag_naming_convention():
     """Verify that DAG IDs adhere to `<frequency>_<domain>_<action>` naming standard."""
-    dag_path = Path("airflow/dags/daily_btc_batch_and_dbt.py")
+    dag_path = DAGS_DIR / "daily_btc_batch_and_dbt.py"
     assert dag_path.exists(), "Expected DAG file daily_btc_batch_and_dbt.py not found"
 
     content = dag_path.read_text(encoding="utf-8")
@@ -31,7 +33,7 @@ def test_airflow_dag_naming_convention():
 
 def test_airflow_dag_silver_registration_and_fail_fast():
     """Verify DAG handles silver table registration and fails fast if spark is unavailable."""
-    dag_path = Path("airflow/dags/daily_btc_batch_and_dbt.py")
+    dag_path = DAGS_DIR / "daily_btc_batch_and_dbt.py"
     content = dag_path.read_text(encoding="utf-8")
 
     assert (
@@ -47,7 +49,7 @@ def test_airflow_dag_silver_registration_and_fail_fast():
 
 def test_airflow_dag_scripts_exist():
     """Verify dedicated helper scripts referenced by DAG tasks exist and have valid syntax."""
-    script_path = Path("airflow/dags/scripts/register_trino_silver.py")
+    script_path = DAGS_DIR / "scripts" / "register_trino_silver.py"
     assert script_path.exists(), "register_trino_silver.py helper script not found"
     content = script_path.read_text(encoding="utf-8")
     parsed = ast.parse(content, filename=str(script_path))

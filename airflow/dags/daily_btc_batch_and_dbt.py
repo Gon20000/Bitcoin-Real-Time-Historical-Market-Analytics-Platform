@@ -25,6 +25,7 @@ try:
         ProfileConfig,
         ProjectConfig,
         RenderConfig,
+        TestBehavior,
     )
 
     COSMOS_AVAILABLE = True
@@ -131,6 +132,7 @@ with DAG(
             execution_config=execution_config,
             render_config=RenderConfig(
                 dbt_executable_path=DBT_VENV_BIN,
+                test_behavior=TestBehavior.AFTER_ALL,
                 emit_datasets=False,
             ),
         )
