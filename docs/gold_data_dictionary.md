@@ -14,6 +14,7 @@ The Gold Layer is the business-level data representation, structured to support 
 | date_key         | INT           | Surrogate key uniquely identifying each date record in the dimension table (e.g., 20240101).  |
 | calendar_date    | DATE          | The calendar date, formatted as YYYY-MM-DD (e.g., 2024-01-01).                                |
 | day_of_week      | INT           | The numeric day of the week (e.g., 1 for Monday, 7 for Sunday).                               |
+| day_name         | NVARCHAR(50)  | The full name of the weekday (e.g., 'Monday', 'Sunday').                                      |
 | day_of_month     | INT           | The day of the month as an integer value (e.g., 15).                                          |
 | month_of_year    | INT           | The month of the year as a numeric value (e.g., 12).                                          |
 | month_name       | NVARCHAR(50)  | The full name of the calendar month (e.g., 'January', 'December').                            |
@@ -47,14 +48,14 @@ The Gold Layer is the business-level data representation, structured to support 
 | rsi_regime           | NVARCHAR(50)  | The classification of market momentum based on RSI: Overbought (rsi >= 70), Bullish (55 < rsi < 70), Neutral (45 <= rsi <= 55), Bearish (30 < rsi < 45), Oversold (rsi <= 30). |
 | imbalance_regime     | NVARCHAR(50)  | Categorization of order flow imbalance ratio into defined intervals: Heavy Buying (imbalance > +0.50), Moderate Buying (+0.15 < imbalance <= +0.50), Neutral (-0.15 <= imbalance <= +0.15), Moderate Selling (-0.50 <= imbalance < -0.15), Heavy Selling (imbalance < -0.50). |
 | volatility_regime    | NVARCHAR(50)  | The classification of market volatility: Extreme (vol > 0.015), High (vol > 0.008), Moderate (vol > 0.003), Low / Squeeze (vol <= 0.003). |
-| spread_category      | NVARCHAR(50)  | The category of the candlestick price spread (e.g., 'Wide', 'Normal', 'Compressed').         |
+| spread_category      | NVARCHAR(50)  | The category of the candlestick price spread: Wide (spread > 20.00 USDT), Normal (5.00 <= spread <= 20.00 USDT), Compressed (spread < 5.00 USDT). |
 | is_volatility_spike  | BOOLEAN       | Indicates whether an abnormal volatility spike occurred (realized_vol_60s > 2.5 * MA(vol_60s, 300s)). |
-| extreme_wick_flag    | BOOLEAN       | Indicates whether the candle has an extreme noise wick requiring cleaning (e.g., 'TRUE', 'FALSE'). |
+| extreme_wick_flag    | BOOLEAN       | Indicates whether the candle has an extreme noise wick requiring cleaning: TRUE when candle_spread > 5 * ABS(close - open) AND candle_spread > 3 * MA(candle_spread, 300s). |
 
 ---
 
-### 4. **fact_btc_klines_1s**
-- **Purpose:** Stores 1-second grain transactional and analytical candlestick metrics for Bitcoin market analysis.
+### 4. **fct_btc_klines_1s**
+- **Purpose:** Stores 1-second grain transactional and analytical candlestick metrics for Bitcoin market analysis (Delta Lake incremental model merged on `fact_key` and partitioned monthly by `year_month`).
 - **Columns:**
 
 | Column Name                     | Data Type        | Description                                                                                   |
@@ -82,3 +83,14 @@ The Gold Layer is the business-level data representation, structured to support 
 | buy_sell_imbalance              | DECIMAL(18, 8)   | The order flow imbalance ratio between taker buy and taker sell volumes (e.g., 0.17241379).   |
 | rsi_14_sec                      | DECIMAL(18, 8)   | The Relative Strength Index calculated over a 14-second rolling window (e.g., 58.45000000).   |
 | realized_volatility_60s         | DECIMAL(18, 8)   | The rolling realized volatility of 1-second log returns over 60 seconds (e.g., 0.00421000).   |
+| year_month                      | INT              | Monthly Delta Lake partition key in YYYYMM format derived from UTC open_time (e.g., 202611).  |
+
+---
+
+### 5. **metricflow_time_spine**
+- **Purpose:** Continuous daily time spine materialized from `dim_date` for dbt MetricFlow (`dbt-core <= 1.8` convention).
+- **Columns:**
+
+| Column Name | Data Type | Description                                                      |
+|-------------|-----------|------------------------------------------------------------------|
+| date_day    | DATE      | Continuous daily calendar date (e.g., 2024-01-01).               |
