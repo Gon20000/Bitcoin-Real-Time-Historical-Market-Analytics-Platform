@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from airflow.operators.bash import BashOperator
 from airflow.operators.empty import EmptyOperator
@@ -35,6 +35,7 @@ except ImportError:
 DBT_PROJECT_DIR = os.getenv("DBT_PROJECT_DIR", "/opt/airflow/dbt-transformations")
 DBT_PROFILES_DIR = os.getenv("DBT_PROFILES_DIR", "/opt/airflow/dbt-transformations")
 DBT_VENV_BIN = os.getenv("DBT_VENV_BIN", "/opt/airflow/dbt_venv/bin/dbt")
+DBT_VENV_PYTHON = os.path.join(os.path.dirname(DBT_VENV_BIN), "python")
 
 default_args = {
     "owner": "airflow",
@@ -56,41 +57,11 @@ def log_pipeline_start() -> None:
 
 def register_silver_delta_table() -> None:
     """Ensure schemas exist and register physical Silver Delta table in Trino catalog."""
-    try:
-        from trino import dbapi
-
-        conn = dbapi.connect(
-            host=os.getenv("TRINO_HOST", "trino"),
-            port=int(os.getenv("TRINO_PORT", "8080")),
-            user="admin",
-            catalog="delta",
-            schema="default",
-        )
-        cur = conn.cursor()
-        cur.execute("CREATE SCHEMA IF NOT EXISTS delta.silver")
-        cur.execute("CREATE SCHEMA IF NOT EXISTS delta.gold")
-        cur.execute("SHOW TABLES FROM delta.silver LIKE 'binance_klines_1s'")
-        if not cur.fetchall():
-            cur.execute(
-                "CALL delta.system.register_table("
-                "schema_name => 'silver', "
-                "table_name => 'binance_klines_1s', "
-                "table_location => '/opt/spark/data/silver/stg_binance_klines_1s')"
-            )
-            print("Registered delta.silver.binance_klines_1s in Trino catalog.")
-        else:
-            print(
-                "Table delta.silver.binance_klines_1s is already registered in Trino."
-            )
-        cur.close()
-        conn.close()
-    except ImportError:
-        # Fallback to invoking the dedicated registration script in dbt_venv where trino is installed
-        script_path = os.path.join(
-            os.path.dirname(__file__), "scripts", "register_trino_silver.py"
-        )
-        cmd = ["/opt/airflow/dbt_venv/bin/python", script_path]
-        subprocess.check_call(cmd)
+    script_path = os.path.join(
+        os.path.dirname(__file__), "scripts", "register_trino_silver.py"
+    )
+    dbt_venv_python = os.path.join(os.path.dirname(DBT_VENV_BIN), "python")
+    subprocess.check_call([dbt_venv_python, script_path])
 
 
 with DAG(
@@ -100,9 +71,10 @@ with DAG(
         "Extract daily historical BTC/USDT CSVs via Spark and transform into"
         " Gold Star Schema via dbt/Trino"
     ),
-    schedule_interval="0 0 * * *",
-    start_date=datetime(2024, 1, 1),
+    schedule="0 0 * * *",
+    start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
     catchup=False,
+    max_active_runs=1,
     tags=["btc", "speed-batch", "dbt", "trino", "delta-lake"],
 ) as dag:
     start_pipeline = EmptyOperator(task_id="start_pipeline")
@@ -117,12 +89,12 @@ with DAG(
         bash_command=(
             "if command -v /opt/spark/bin/spark-submit >/dev/null 2>&1; then "
             "/opt/spark/bin/spark-submit "
-            "--master ${AIRFLOW_CONN_SPARK_DEFAULT:-spark://spark-master:7077} "
+            "--master ${SPARK_MASTER_URL:-${AIRFLOW_CONN_SPARK_DEFAULT:-spark://spark-master:7077}} "
             "--packages io.delta:delta-spark_2.12:3.1.0 "
             "--conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension "
             "--conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog "
             "--conf spark.sql.session.timeZone=UTC "
-            "--conf spark.driver.host=airflow-scheduler "
+            "--conf spark.driver.host=${SPARK_DRIVER_HOST:-$(hostname -i)} "
             "/opt/airflow/spark-jobs/batch_historical_ingest.py; "
             "else "
             "echo 'ERROR: /opt/spark/bin/spark-submit client not found. Cannot submit batch historical ingest.' >&2; "
@@ -158,6 +130,7 @@ with DAG(
             profile_config=profile_config,
             execution_config=execution_config,
             render_config=RenderConfig(
+                dbt_executable_path=DBT_VENV_BIN,
                 emit_datasets=False,
             ),
         )
@@ -174,15 +147,20 @@ with DAG(
     validate_gold_metrics = BashOperator(
         task_id="validate_gold_metrics",
         bash_command=(
-            "/opt/airflow/dbt_venv/bin/python -c '"
-            "from trino import dbapi; "
-            'conn = dbapi.connect(host="trino", port=8080, user="admin", catalog="delta", schema="gold"); '
-            "cur = conn.cursor(); "
-            'cur.execute("SELECT COUNT(*) FROM fct_btc_klines_1s"); '
-            "rows = cur.fetchone()[0]; "
-            'assert rows > 0, "Validation Error: fct_btc_klines_1s is empty"; '
-            'print(f"Validation SUCCESS: fct_btc_klines_1s contains {rows} verified gold records."); '
-            "'"
+            f"{DBT_VENV_PYTHON} - <<'EOF'\n"
+            "import os\n"
+            "from trino import dbapi\n"
+            'conn = dbapi.connect(host=os.getenv("TRINO_HOST", "trino"), port=int(os.getenv("TRINO_PORT", "8080")), user="admin", catalog="delta", schema="gold")\n'
+            "cur = conn.cursor()\n"
+            "try:\n"
+            '    cur.execute("SELECT MAX(fact_key) FROM fct_btc_klines_1s")\n'
+            "    max_key = cur.fetchone()[0]\n"
+            '    assert max_key is not None, "Validation Error: fct_btc_klines_1s is empty"\n'
+            '    print(f"Validation SUCCESS: fct_btc_klines_1s latest fact_key={max_key}.")\n'
+            "finally:\n"
+            "    cur.close()\n"
+            "    conn.close()\n"
+            "EOF"
         ),
     )
 
