@@ -28,6 +28,8 @@ def get_spark_session() -> SparkSession:
             "spark.sql.shuffle.partitions",
             os.getenv("SPARK_SHUFFLE_PARTITIONS", "8"),
         )
+        .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
         .config("spark.databricks.delta.optimizeWrite.enabled", "true")
         .getOrCreate()
     )
@@ -87,11 +89,8 @@ def transform_to_silver(raw_df: DataFrame) -> DataFrame:
             )
             .otherwise(F.col("close_time")),
         )
-        .withColumn("open_time", F.to_timestamp(F.from_unixtime("open_time_sec")))
-        .withColumn(
-            "close_time",
-            F.to_timestamp(F.from_unixtime(F.col("close_time_sec") + 1)),
-        )
+        .withColumn("open_time", F.timestamp_seconds("open_time_sec"))
+        .withColumn("close_time", F.timestamp_seconds(F.col("close_time_sec") + 1))
     )
 
     # 2. Enforce DECIMAL(18, 8) and align field names with Gold layer contracts
@@ -134,6 +133,14 @@ def transform_to_silver(raw_df: DataFrame) -> DataFrame:
     silver_df = (
         silver_df.filter(validation_filter)
         .dropDuplicates(["open_time"])
+        # Hash by timestamp as well as storage partition keys: hashing only by
+        # year/month creates at most one Spark task per month and starves workers.
+        .repartition(
+            int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "8")),
+            "year",
+            "month",
+            "open_time",
+        )
         .sortWithinPartitions("open_time")
     )
 
@@ -151,7 +158,6 @@ def transform_to_silver(raw_df: DataFrame) -> DataFrame:
         "taker_buy_base_asset_volume",
         "taker_buy_quote_asset_volume",
         "is_candle_closed",
-        "ignore",
         "year",
         "month",
     ]

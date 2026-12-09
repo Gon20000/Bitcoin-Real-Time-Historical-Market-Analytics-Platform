@@ -24,3 +24,7 @@ models:
       +schema: gold
       +materialized: table
       +on_schema_change: "append_new_columns"
+      fct_btc_klines_1s:
+        # Trino 440 Delta Lake connector does not bind a transaction-log synchronizer
+        # for file:/// DML writes (MERGE/INSERT), so local file metastore runs use full_refresh.
+        +full_refresh: true

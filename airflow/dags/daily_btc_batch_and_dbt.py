@@ -1,6 +1,6 @@
 """
-Daily Bitcoin Market Analytics Batch Ingestion & dbt Cosmos Orchestration DAG.
-Pipeline Schedule: Daily at midnight UTC (0 0 * * *)
+Initial Historical Bitcoin Market Analytics Batch Load & dbt Cosmos Orchestration DAG.
+Pipeline Schedule: Manual / on-demand initial load (schedule=None)
 Domain: BTC/USDT 1-Second Analytics
 Guardrails: Verb-first task IDs, UTC timezone alignment, PEP 8 compliance.
 """
@@ -9,13 +9,24 @@ from __future__ import annotations
 
 import os
 import subprocess
-from datetime import datetime, timedelta, timezone
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.request import urlopen
 
+import pendulum
+from airflow.models.param import Param
 from airflow.operators.bash import BashOperator
 from airflow.operators.empty import EmptyOperator
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 
 from airflow import DAG
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import binance_historical_extract as _extract
 
 try:
     from cosmos import (
@@ -32,6 +43,9 @@ try:
 except ImportError:
     COSMOS_AVAILABLE = False
 
+
+DATA_DIR = Path(os.getenv("HISTORICAL_DATA_DIR", "/opt/spark/data/bronze/historical"))
+MAX_EXTRACTED_BYTES = _extract.MAX_EXTRACTED_BYTES
 
 DBT_PROJECT_DIR = os.getenv("DBT_PROJECT_DIR", "/opt/airflow/dbt-transformations")
 DBT_PROFILES_DIR = os.getenv("DBT_PROFILES_DIR", "/opt/airflow/dbt-transformations")
@@ -51,8 +65,30 @@ default_args = {
 def log_pipeline_start() -> None:
     """Log pipeline execution metadata."""
     print(
-        "Starting Daily BTC Batch Ingestion and dbt Star Schema transformation"
-        " pipeline."
+        "Starting Initial Historical BTC Batch Load and dbt Star Schema"
+        " transformation pipeline."
+    )
+
+
+def generate_file_list() -> list[dict[str, str]]:
+    """Build the ordered list of monthly and daily archives for the requested range."""
+    return _extract.generate_file_list(
+        get_current_context(),
+        data_dir=DATA_DIR,
+        now_fn=pendulum.now,
+        urlopen_fn=urlopen,
+    )
+
+
+def download_archive(url: str, filename: str, csv_filename: str) -> None:
+    """Download, SHA-256 verify, and atomically extract a Binance Vision CSV."""
+    _extract.download_archive(
+        url,
+        filename,
+        csv_filename,
+        data_dir=DATA_DIR,
+        urlopen_fn=urlopen,
+        max_extracted_bytes=MAX_EXTRACTED_BYTES,
     )
 
 
@@ -69,14 +105,36 @@ with DAG(
     dag_id="daily_btc_batch_and_dbt",
     default_args=default_args,
     description=(
-        "Extract daily historical BTC/USDT CSVs via Spark and transform into"
-        " Gold Star Schema via dbt/Trino"
+        "Initial historical load: extract BTC/USDT 1s archives via Airflow,"
+        " ingest to Silver Delta Lake via Spark, and build Gold Star Schema"
+        " via dbt/Trino"
     ),
-    schedule="0 0 * * *",
-    start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
+    schedule=None,
+    start_date=datetime(2024, 1, 1, tzinfo=UTC),
     catchup=False,
     max_active_runs=1,
-    tags=["btc", "speed-batch", "dbt", "trino", "delta-lake"],
+    params={
+        "start_date": Param(
+            "2017-08-17",
+            type="string",
+            format="date",
+        ),
+        "end_date": Param(
+            None,
+            type=["null", "string"],
+            format="date",
+        ),
+    },
+    tags=[
+        "btc",
+        "initial-load",
+        "historical",
+        "binance",
+        "spark",
+        "dbt",
+        "trino",
+        "delta-lake",
+    ],
 ) as dag:
     start_pipeline = EmptyOperator(task_id="start_pipeline")
 
@@ -85,12 +143,27 @@ with DAG(
         python_callable=log_pipeline_start,
     )
 
+    generate_file_list_task = PythonOperator(
+        task_id="generate_file_list",
+        python_callable=generate_file_list,
+    )
+
+    download_archive_tasks = PythonOperator.partial(
+        task_id="download_archive",
+        python_callable=download_archive,
+        max_active_tis_per_dag=4,
+    ).expand(op_kwargs=generate_file_list_task.output)
+
     trigger_spark_historical_ingest = BashOperator(
         task_id="trigger_spark_historical_ingest",
+        # Allow Spark to proceed when download_archive is skipped (0 pending files).
+        trigger_rule="none_failed_min_one_success",
         bash_command=(
             "if command -v /opt/spark/bin/spark-submit >/dev/null 2>&1; then "
             "/opt/spark/bin/spark-submit "
             "--master ${SPARK_MASTER_URL:-${AIRFLOW_CONN_SPARK_DEFAULT:-spark://spark-master:7077}} "
+            "--driver-memory ${SPARK_DRIVER_MEMORY:-2G} "
+            "--executor-memory ${SPARK_EXECUTOR_MEMORY:-3G} "
             "--packages io.delta:delta-spark_2.12:3.1.0 "
             "--conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension "
             "--conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog "
@@ -168,10 +241,13 @@ with DAG(
 
     end_pipeline = EmptyOperator(task_id="end_pipeline")
 
+    (start_pipeline >> emit_pipeline_start_log >> generate_file_list_task)
     (
-        start_pipeline
-        >> emit_pipeline_start_log
+        [generate_file_list_task, download_archive_tasks]
         >> trigger_spark_historical_ingest
+    )
+    (
+        trigger_spark_historical_ingest
         >> register_trino_silver_table
         >> transform_dbt_models
         >> validate_gold_metrics
