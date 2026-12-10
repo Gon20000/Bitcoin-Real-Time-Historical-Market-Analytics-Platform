@@ -104,7 +104,18 @@ def run_spark_historical_ingest() -> None:
         print("[INFO] No archive files selected; skipping Spark ingestion.")
         return
 
-    command = [
+    command = _spark_submit_command()
+
+    if context.get("params", {}).get("initial_load", False):
+        command.append("--initial-load")
+
+    command.extend(["--input-files", *input_files])
+    subprocess.check_call(command)
+
+
+def _spark_submit_command() -> list[str]:
+    """Build the common Spark submit command for Silver table operations."""
+    return [
         os.getenv("SPARK_SUBMIT_BIN", "/opt/spark/bin/spark-submit"),
         "--master",
         os.getenv(
@@ -128,11 +139,10 @@ def run_spark_historical_ingest() -> None:
         "/opt/airflow/spark-jobs/batch_historical_ingest.py",
     ]
 
-    if context.get("params", {}).get("initial_load", False):
-        command.append("--initial-load")
 
-    command.extend(["--input-files", *input_files])
-    subprocess.check_call(command)
+def initialize_silver_delta_table() -> None:
+    """Initialize the Silver Delta table before any batch writer runs."""
+    subprocess.check_call([*_spark_submit_command(), "--initialize-empty-table"])
 
 
 def register_silver_delta_table() -> None:
@@ -204,6 +214,11 @@ with DAG(
         python_callable=download_archive,
         max_active_tis_per_dag=4,
     ).expand(op_kwargs=generate_file_list_task.output)
+
+    initialize_silver_delta_table_task = PythonOperator(
+        task_id="initialize_silver_delta_table",
+        python_callable=initialize_silver_delta_table,
+    )
 
     trigger_spark_historical_ingest = PythonOperator(
         task_id="trigger_spark_historical_ingest",
@@ -277,8 +292,9 @@ with DAG(
     end_pipeline = EmptyOperator(task_id="end_pipeline")
 
     (start_pipeline >> emit_pipeline_start_log >> generate_file_list_task)
+    generate_file_list_task >> initialize_silver_delta_table_task
     (
-        [generate_file_list_task, download_archive_tasks]
+        [download_archive_tasks, initialize_silver_delta_table_task]
         >> trigger_spark_historical_ingest
     )
     (

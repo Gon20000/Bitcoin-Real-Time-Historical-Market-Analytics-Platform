@@ -47,6 +47,22 @@ def test_airflow_dag_silver_registration_and_fail_fast():
     ), "DAG must define register_silver_delta_table function"
 
 
+def test_silver_initialization_precedes_batch_ingestion():
+    """Verify the batch DAG initializes Silver before Spark ingestion."""
+    dag_path = DAGS_DIR / "daily_btc_batch_and_dbt.py"
+    content = " ".join(dag_path.read_text(encoding="utf-8").split())
+
+    assert 'task_id="initialize_silver_delta_table"' in content
+    assert "python_callable=initialize_silver_delta_table" in content
+    assert (
+        "generate_file_list_task >> initialize_silver_delta_table_task" in content
+    )
+    assert (
+        "[download_archive_tasks, initialize_silver_delta_table_task] "
+        ">> trigger_spark_historical_ingest" in content
+    )
+
+
 def test_airflow_dag_scripts_exist():
     """Verify dedicated helper scripts referenced by DAG tasks exist and have valid syntax."""
     script_path = DAGS_DIR / "scripts" / "register_trino_silver.py"
