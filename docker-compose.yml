@@ -14,6 +14,9 @@ x-airflow-common: &airflow-common
     - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=True
     - AIRFLOW_CONN_SPARK_DEFAULT=spark://spark-master:7077
     - DBT_PROFILES_DIR=/opt/airflow/dbt-transformations
+    - DBT_LOG_PATH=/tmp/dbt_logs
+    - DBT_TARGET_PATH=/tmp/dbt_target
+    - DBT_PACKAGES_INSTALL_PATH=/tmp/dbt_packages
     - PYSPARK_PYTHON=python3.11
     - PYSPARK_DRIVER_PYTHON=python3.11
   volumes:
@@ -180,6 +183,14 @@ services:
     container_name: btc-spark-streaming
     profiles: ["streaming", "full-stack"]
     user: "0:${DATA_GID:-0}"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-prod.binance.btc_usdt_1s.v1}
+      CHECKPOINT_DIR: ${CHECKPOINT_DIR:-/opt/spark/checkpoints/streaming_silver_merge}
+    volumes:
+      - ./spark-jobs:/opt/spark/jobs
+      - ./data:/opt/spark/data
+      - ./data/checkpoints:/opt/spark/checkpoints
     command:
       - /bin/bash
       - -c
@@ -187,6 +198,7 @@ services:
         umask 0002 && exec /opt/spark/bin/spark-submit
         --master spark://spark-master:7077
         --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,io.delta:delta-spark_2.12:3.1.0
+        --conf "spark.driver.host=spark-streaming-job"
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension"
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
         --conf "spark.sql.session.timeZone=UTC"
@@ -194,10 +206,9 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-
       spark-master:
         condition: service_healthy
-    restart: on-failure
+    restart: unless-stopped
 
   spark-batch-job:
     <<: *spark-common
@@ -342,6 +353,9 @@ services:
       - .env
     environment:
       - DBT_PROFILES_DIR=/opt/airflow/dbt-transformations
+      - DBT_LOG_PATH=/tmp/dbt_logs
+      - DBT_TARGET_PATH=/tmp/dbt_target
+      - DBT_PACKAGES_INSTALL_PATH=/tmp/dbt_packages
       - TRINO_HOST=trino
       - TRINO_PORT=8080
     volumes:
