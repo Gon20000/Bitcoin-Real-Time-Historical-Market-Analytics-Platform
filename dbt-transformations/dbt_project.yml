@@ -15,6 +15,8 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+packages-install-path: "{{ env_var('DBT_PACKAGES_INSTALL_PATH', 'dbt_packages') }}"
+
 models:
   btc_market_analytics:
     staging:

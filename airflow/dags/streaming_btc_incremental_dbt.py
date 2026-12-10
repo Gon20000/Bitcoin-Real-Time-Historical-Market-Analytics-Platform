@@ -91,7 +91,8 @@ with DAG(
         task_id="transform_gold_incremental",
         bash_command=(
             f"cd {DBT_PROJECT_DIR} && "
-            f"{DBT_VENV_BIN} run --profiles-dir {DBT_PROFILES_DIR} --select +fct_btc_klines_1s"
+            f"{DBT_VENV_BIN} run --profiles-dir {DBT_PROFILES_DIR} "
+            "--select +fct_btc_klines_1s"
         ),
     )
 

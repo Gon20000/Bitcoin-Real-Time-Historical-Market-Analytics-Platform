@@ -48,6 +48,8 @@ up-stream:
 	docker compose --profile streaming up -d
 
 up-orch:
+	@echo "Setting open permissions for Docker volumes..."
+	chmod 777 airflow/logs airflow/plugins airflow/config
 	@echo "Starting orchestration layer..."
 	docker compose --profile orchestration up -d
 

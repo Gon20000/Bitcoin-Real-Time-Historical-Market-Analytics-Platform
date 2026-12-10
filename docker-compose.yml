@@ -14,6 +14,9 @@ x-airflow-common: &airflow-common
     - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=True
     - AIRFLOW_CONN_SPARK_DEFAULT=spark://spark-master:7077
     - DBT_PROFILES_DIR=/opt/airflow/dbt-transformations
+    - DBT_LOG_PATH=/tmp/dbt_logs
+    - DBT_TARGET_PATH=/tmp/dbt_target
+    - DBT_PACKAGES_INSTALL_PATH=/tmp/dbt_packages
     - PYSPARK_PYTHON=python3.11
     - PYSPARK_DRIVER_PYTHON=python3.11
   volumes:
@@ -348,6 +351,9 @@ services:
       - .env
     environment:
       - DBT_PROFILES_DIR=/opt/airflow/dbt-transformations
+      - DBT_LOG_PATH=/tmp/dbt_logs
+      - DBT_TARGET_PATH=/tmp/dbt_target
+      - DBT_PACKAGES_INSTALL_PATH=/tmp/dbt_packages
       - TRINO_HOST=trino
       - TRINO_PORT=8080
     volumes:
