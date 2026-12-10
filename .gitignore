@@ -80,9 +80,7 @@ ipython_config.py
 !.env.example
 
 # Local Data Lake & Checkpoints
-/data/*
-!/data/.gitkeep
-/btc_gold*.csv
+data/
 airflow/logs/
 
 # PyCharm
