@@ -103,6 +103,7 @@ def parse_args() -> argparse.Namespace:
 def initialize_empty_silver_table(spark: SparkSession, output_path: str) -> None:
     """Create the empty partitioned table once, before starting any writers."""
     if DeltaTable.isDeltaTable(spark, output_path):
+        validate_silver_schema(spark, output_path)
         print(f"[INFO] Silver Delta table already exists: {output_path}")
         return
 
@@ -140,6 +141,21 @@ def initialize_empty_silver_table(spark: SparkSession, output_path: str) -> None
         .save(output_path)
     )
     print(f"[INFO] Initialized empty Silver Delta table: {output_path}")
+
+
+def validate_silver_schema(spark: SparkSession, output_path: str) -> None:
+    """Reject existing Silver tables that do not match the current column contract."""
+    actual_columns = set(DeltaTable.forPath(spark, output_path).toDF().columns)
+    expected_columns = set(SILVER_COLUMNS)
+    if actual_columns != expected_columns:
+        missing_columns = sorted(expected_columns - actual_columns)
+        unexpected_columns = sorted(actual_columns - expected_columns)
+        raise RuntimeError(
+            f"Silver Delta table at {output_path} has an incompatible schema "
+            f"(missing columns: {missing_columns}; unexpected columns: {unexpected_columns}). "
+            "Stop ingestion writers and migrate or rebuild the table to match the current "
+            "Silver schema before retrying."
+        )
 
 
 def transform_to_silver(raw_df: DataFrame) -> DataFrame:
@@ -260,6 +276,7 @@ def write_initial_silver_load(df: DataFrame, output_path: str) -> None:
             f"Silver Delta table does not exist at {output_path}. "
             "Initialize it before running --initial-load."
         )
+    validate_silver_schema(spark, output_path)
 
     target = DeltaTable.forPath(spark, output_path)
     if target.toDF().limit(1).count() != 0:
@@ -281,6 +298,7 @@ def write_to_silver_delta(df: DataFrame, output_path: str) -> None:
             f"Silver Delta table does not exist at {output_path}. "
             "Run once with --initialize-empty-table before starting writers."
         )
+    validate_silver_schema(spark, output_path)
 
     # This path is intended for bounded daily/backfill batches, not the full history.
     cached_df = df.persist(StorageLevel.MEMORY_AND_DISK)
