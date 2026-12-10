@@ -1,3 +1,4 @@
+import importlib
 import os
 import sys
 from datetime import timedelta
@@ -15,7 +16,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-import binance_historical_extract as _extract
+_extract = importlib.import_module("binance_historical_extract")
 
 DATA_DIR = Path(os.getenv("HISTORICAL_DATA_DIR", "/opt/spark/data/bronze/historical"))
 
@@ -42,41 +43,17 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
 def prepare_batch_run_conf() -> dict[str, str | bool | None]:
     """Pass the same bounded date range to the downstream ingestion DAG."""
     ctx = get_current_context()
-    dag_run = ctx.get("dag_run")
-    params = dict(ctx.get("params") or {})
-
-    if dag_run and dag_run.run_type == "manual":
-        return {
-            "start_date": params.get("start_date", "2017-08-17"),
-            "end_date": params.get("end_date"),
-            "initial_load": bool(params.get("initial_load", False)),
-        }
-
-    today = pendulum.now("UTC").start_of("day")
-    return {
-        "start_date": today.subtract(days=2).to_date_string(),
-        "end_date": today.subtract(days=1).to_date_string(),
-        "initial_load": False,
-    }
+    return _extract.resolve_run_range(ctx, now_fn=pendulum.now)
 
 
 def generate_file_list() -> list[dict[str, str]]:
     """Build the ordered list of monthly and daily archives for the requested range."""
     ctx = get_current_context()
-    dag_run = ctx.get("dag_run")
-    params = dict(ctx.get("params") or {})
-    run_conf = dict(getattr(dag_run, "conf", None) or {})
-    initial_load = bool(run_conf.get("initial_load", params.get("initial_load", False)))
-
-    if (
-        dag_run
-        and dag_run.run_type != "manual"
-        and not initial_load
-        and params.get("start_date") == "2017-08-17"
-    ):
-        params["start_date"] = pendulum.now("UTC").subtract(days=2).to_date_string()
-
-    patched_ctx = {**ctx, "params": params}
+    resolved = _extract.resolve_run_range(ctx, now_fn=pendulum.now)
+    patched_ctx = {
+        **ctx,
+        "params": {**(ctx.get("params") or {}), **resolved},
+    }
     return _extract.generate_file_list(
         patched_ctx,
         data_dir=DATA_DIR,

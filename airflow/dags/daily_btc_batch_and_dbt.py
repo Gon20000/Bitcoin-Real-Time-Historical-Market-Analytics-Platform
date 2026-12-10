@@ -1,13 +1,17 @@
 """
-Initial Historical Bitcoin Market Analytics Batch Load & dbt Cosmos Orchestration DAG.
-Pipeline Schedule: Manual / on-demand initial load (schedule=None)
+Batch & Daily Bitcoin Market Analytics Ingestion & dbt Cosmos Orchestration DAG.
+Pipeline Schedule: Triggered daily by download_binance_btcusdt_historical via
+TriggerDagRunOperator, and executable on-demand for bounded backfills or
+one-time initial historical loads.
 Domain: BTC/USDT 1-Second Analytics
 Guardrails: Verb-first task IDs, UTC timezone alignment, PEP 8 compliance.
 """
 
 from __future__ import annotations
 
+import importlib
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,7 +31,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-import binance_historical_extract as _extract
+_extract = importlib.import_module("binance_historical_extract")
 
 try:
     from cosmos import (
@@ -52,6 +56,11 @@ DBT_PROJECT_DIR = os.getenv("DBT_PROJECT_DIR", "/opt/airflow/dbt-transformations
 DBT_PROFILES_DIR = os.getenv("DBT_PROFILES_DIR", "/opt/airflow/dbt-transformations")
 DBT_VENV_BIN = os.getenv("DBT_VENV_BIN", "/opt/airflow/dbt_venv/bin/dbt")
 DBT_VENV_PYTHON = os.path.join(os.path.dirname(DBT_VENV_BIN), "python")
+DBT_TARGET = os.getenv("DBT_TARGET", "dev")
+DBT_RUN_FULL_SCAN_TESTS = (
+    os.getenv("DBT_RUN_FULL_SCAN_TESTS", "false").lower() == "true"
+)
+DBT_EXCLUDE_SELECTORS = [] if DBT_RUN_FULL_SCAN_TESTS else ["tag:full_scan"]
 
 default_args = {
     "owner": "airflow",
@@ -72,15 +81,17 @@ def log_pipeline_start() -> None:
 
 
 def _context_with_run_conf() -> dict:
-    """Include DAG-run trigger configuration in the task parameters."""
+    """Include DAG-run trigger configuration and guard against accidental backfills."""
     context = get_current_context()
     dag_run = context.get("dag_run")
     conf = getattr(dag_run, "conf", None) or {}
+    resolved = _extract.resolve_run_range(context, now_fn=pendulum.now)
     return {
         **context,
         "params": {
             **context.get("params", {}),
             **conf,
+            **resolved,
         },
     }
 
@@ -108,20 +119,56 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
     )
 
 
+def _should_include_intraday(params: dict) -> bool:
+    """Determine whether today's closed REST intraday candles should be ingested."""
+    return (
+        bool(params.get("include_intraday", False))
+        or os.getenv("ENABLE_INTRADAY_BACKFILL", "false").lower() == "true"
+    )
+
+
+def _should_run_vacuum(params: dict, *, now_fn=pendulum.now) -> bool:
+    """Run Delta VACUUM on Sunday UTC (weekly), or when explicitly requested."""
+    if bool(params.get("run_vacuum", False)):
+        return True
+    mode = os.getenv("ENABLE_SILVER_VACUUM", "weekly").strip().lower()
+    if mode == "true":
+        return True
+    if mode == "weekly":
+        return now_fn("UTC").weekday() == 6
+    return False
+
+
 def run_spark_historical_ingest() -> None:
-    """Submit only the CSV files planned for this Airflow run."""
+    """Ensure Silver table, ingest selected CSVs, and compact touched partitions in one Spark JVM."""
+    _extract.set_group_writable_umask()
     context = _context_with_run_conf()
+    params = context.get("params", {})
     archives = context["ti"].xcom_pull(task_ids="generate_file_list") or []
     input_files = [str(DATA_DIR / item["csv_filename"]) for item in archives]
+    is_initial_load = bool(params.get("initial_load", False))
+
+    if _should_include_intraday(params) and not is_initial_load:
+        intraday_csv = _extract.fetch_intraday_klines_csv(
+            data_dir=DATA_DIR,
+            now_fn=pendulum.now,
+            urlopen_fn=urlopen,
+        )
+        if intraday_csv is not None:
+            input_files.append(str(intraday_csv))
 
     if not input_files:
         print("[INFO] No archive files selected; skipping Spark ingestion.")
         return
 
-    command = _spark_submit_command()
+    command = [*_spark_submit_command(), "--ensure-table"]
 
-    if context.get("params", {}).get("initial_load", False):
+    if is_initial_load:
         command.append("--initial-load")
+    elif os.getenv("ENABLE_SILVER_MAINTENANCE", "true").lower() == "true":
+        command.append("--optimize-after-write")
+        if _should_run_vacuum(params, now_fn=pendulum.now):
+            command.append("--run-vacuum")
 
     command.extend(["--input-files", *input_files])
     subprocess.check_call(command)
@@ -129,8 +176,17 @@ def run_spark_historical_ingest() -> None:
 
 def _spark_submit_command() -> list[str]:
     """Build the common Spark submit command for Silver table operations."""
-    return [
-        os.getenv("SPARK_SUBMIT_BIN", "/opt/spark/bin/spark-submit"),
+    spark_submit_bin = os.getenv("SPARK_SUBMIT_BIN", "/opt/spark/bin/spark-submit")
+    if not (os.path.isfile(spark_submit_bin) or shutil.which(spark_submit_bin)):
+        print(
+            f"ERROR: {spark_submit_bin} client not found. "
+            "Cannot submit batch historical ingest.",
+            file=sys.stderr,
+        )
+        raise FileNotFoundError(f"spark-submit binary not found: {spark_submit_bin}")
+
+    command = [
+        spark_submit_bin,
         "--master",
         os.getenv(
             "SPARK_MASTER_URL",
@@ -152,11 +208,10 @@ def _spark_submit_command() -> list[str]:
         f"spark.driver.host={os.getenv('SPARK_DRIVER_HOST') or socket.gethostbyname(socket.gethostname())}",
         "/opt/airflow/spark-jobs/batch_historical_ingest.py",
     ]
-
-
-def initialize_silver_delta_table() -> None:
-    """Initialize the Silver Delta table before any batch writer runs."""
-    subprocess.check_call([*_spark_submit_command(), "--initialize-empty-table"])
+    silver_output_path = os.getenv("SILVER_OUTPUT_PATH") or os.getenv("OUTPUT_DIR")
+    if silver_output_path:
+        command.extend(["--output-path", silver_output_path])
+    return command
 
 
 def register_silver_delta_table() -> None:
@@ -172,9 +227,9 @@ with DAG(
     dag_id="daily_btc_batch_and_dbt",
     default_args=default_args,
     description=(
-        "Initial historical load: extract BTC/USDT 1s archives via Airflow,"
-        " ingest to Silver Delta Lake via Spark, and build Gold Star Schema"
-        " via dbt/Trino"
+        "Triggered daily by download_binance_btcusdt_historical (or run manually"
+        " for targeted backfills/initial loads): ingest BTC/USDT 1s CSVs to"
+        " Silver Delta Lake via Spark and build Gold Star Schema via dbt/Trino"
     ),
     schedule=None,
     start_date=datetime(2024, 1, 1, tzinfo=UTC),
@@ -197,6 +252,22 @@ with DAG(
             description=(
                 "Use the one-time bulk append path. Silver must already be "
                 "initialized and empty."
+            ),
+        ),
+        "include_intraday": Param(
+            False,
+            type="boolean",
+            description=(
+                "Also fetch closed 1-second candles for today (00:00 UTC to now) "
+                "from Binance REST API."
+            ),
+        ),
+        "run_vacuum": Param(
+            False,
+            type="boolean",
+            description=(
+                "Force Delta VACUUM (168h retention) after ingestion in this run "
+                "(otherwise runs weekly on Sunday UTC)."
             ),
         ),
     },
@@ -229,11 +300,6 @@ with DAG(
         max_active_tis_per_dag=4,
     ).expand(op_kwargs=generate_file_list_task.output)
 
-    initialize_silver_delta_table_task = PythonOperator(
-        task_id="initialize_silver_delta_table",
-        python_callable=initialize_silver_delta_table,
-    )
-
     trigger_spark_historical_ingest = PythonOperator(
         task_id="trigger_spark_historical_ingest",
         # Allow Spark to proceed when download_archive is skipped (0 pending files).
@@ -249,7 +315,7 @@ with DAG(
     if COSMOS_AVAILABLE:
         profile_config = ProfileConfig(
             profile_name="btc_market_analytics",
-            target_name="dev",
+            target_name=DBT_TARGET,
             profiles_yml_filepath=f"{DBT_PROFILES_DIR}/profiles.yml",
         )
 
@@ -270,16 +336,18 @@ with DAG(
             render_config=RenderConfig(
                 dbt_executable_path=DBT_VENV_BIN,
                 test_behavior=TestBehavior.AFTER_ALL,
+                exclude=DBT_EXCLUDE_SELECTORS,
                 emit_datasets=False,
             ),
         )
     else:
+        dbt_exclude_flag = "" if DBT_RUN_FULL_SCAN_TESTS else " --exclude tag:full_scan"
         transform_dbt_models = BashOperator(
             task_id="transform_gold_star_schema",
             bash_command=(
                 f"cd {DBT_PROJECT_DIR} && "
-                f"{DBT_VENV_BIN} run --profiles-dir {DBT_PROFILES_DIR} && "
-                f"{DBT_VENV_BIN} test --profiles-dir {DBT_PROFILES_DIR}"
+                f"{DBT_VENV_BIN} run --target {DBT_TARGET} --profiles-dir {DBT_PROFILES_DIR} && "
+                f"{DBT_VENV_BIN} test --target {DBT_TARGET} --profiles-dir {DBT_PROFILES_DIR}{dbt_exclude_flag}"
             ),
         )
 
@@ -289,7 +357,7 @@ with DAG(
             f"{DBT_VENV_PYTHON} - <<'EOF'\n"
             "import os\n"
             "from trino import dbapi\n"
-            'conn = dbapi.connect(host=os.getenv("TRINO_HOST", "trino"), port=int(os.getenv("TRINO_PORT", "8080")), user="admin", catalog="delta", schema="gold")\n'
+            'conn = dbapi.connect(host=os.getenv("TRINO_HOST", "trino"), port=int(os.getenv("TRINO_PORT", "8080")), user=os.getenv("TRINO_USER", "admin"), catalog=os.getenv("TRINO_CATALOG", "delta"), schema=os.getenv("TRINO_GOLD_SCHEMA", "gold"))\n'
             "cur = conn.cursor()\n"
             "try:\n"
             '    cur.execute("SELECT MAX(fact_key) FROM fct_btc_klines_1s")\n'
@@ -306,9 +374,8 @@ with DAG(
     end_pipeline = EmptyOperator(task_id="end_pipeline")
 
     (start_pipeline >> emit_pipeline_start_log >> generate_file_list_task)
-    generate_file_list_task >> initialize_silver_delta_table_task
     (
-        [download_archive_tasks, initialize_silver_delta_table_task]
+        [generate_file_list_task, download_archive_tasks]
         >> trigger_spark_historical_ingest
     )
     (

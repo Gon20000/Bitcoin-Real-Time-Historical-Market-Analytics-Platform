@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import json
 import logging
 import os
 import re
+import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
-from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 import pendulum
 
@@ -24,21 +27,33 @@ DEFAULT_DATA_DIR = Path(
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "1s"
+DEFAULT_HISTORICAL_START_DATE = "2017-08-17"
 
 MONTHLY_URL = (
     f"https://data.binance.vision/data/spot/monthly/klines/{SYMBOL}/{INTERVAL}/"
 )
 DAILY_URL = f"https://data.binance.vision/data/spot/daily/klines/{SYMBOL}/{INTERVAL}/"
+BINANCE_API_KLINES_URL = "https://api.binance.com/api/v3/klines"
 
 CHUNK_SIZE = 1024 * 1024
 LOG_INTERVAL = 100 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 20 * 1024**3  # 20 GB
 MONTH_BOUNDARY_GRACE_DAYS = 10
+KLINES_API_LIMIT = 1000
 
 CHECKSUM_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 MONTHLY_CSV_PATTERN = re.compile(
     rf"^{re.escape(SYMBOL)}-{re.escape(INTERVAL)}-(\d{{4}}-\d{{2}})\.csv$"
 )
+ARCHIVE_PARTITION_PATTERN = re.compile(
+    rf"^{re.escape(SYMBOL)}-{re.escape(INTERVAL)}-(\d{{4}}-\d{{2}})(?:-\d{{2}}(?:-intraday)?)?\.csv$"
+)
+
+
+def set_group_writable_umask() -> None:
+    """Use group-writable umask (0002) on POSIX hosts so shared mounts stay collaborative."""
+    if hasattr(os, "umask"):
+        os.umask(0o002)
 
 
 def validate_binance_url(url: str) -> None:
@@ -53,6 +68,75 @@ def validate_binance_url(url: str) -> None:
         or parsed_url.password is not None
     ):
         raise ValueError(f"Invalid Binance URL: {url}")
+
+
+def validate_binance_api_url(url: str) -> None:
+    """Ensure REST kline URLs target the official Binance API over HTTPS."""
+    parsed_url = urlparse(url)
+
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.hostname != "api.binance.com"
+        or parsed_url.port not in (None, 443)
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
+        raise ValueError(f"Invalid Binance API URL: {url}")
+
+
+def resolve_run_range(
+    context: dict[str, Any],
+    *,
+    now_fn: Callable[[str], pendulum.DateTime] = pendulum.now,
+) -> dict[str, str | bool | None]:
+    """Resolve effective [start_date, end_date, initial_load] and block accidental backfills.
+
+    Scheduled runs and manual/triggered runs left at the historical default
+    (start_date=2017-08-17, end_date=None, initial_load=False) are clamped to a
+    bounded 2-day window [today - 2d, today - 1d] so clicking Run without explicit
+    backfill intent cannot trigger an unintended full-history load.
+    """
+    dag_run = context.get("dag_run")
+    params = dict(context.get("params") or {})
+    run_conf = dict(getattr(dag_run, "conf", None) or {})
+    effective = {**params, **run_conf}
+
+    initial_load = bool(effective.get("initial_load", False))
+    start_date = effective.get("start_date") or DEFAULT_HISTORICAL_START_DATE
+    end_date = effective.get("end_date")
+
+    is_unbounded_default = (
+        not initial_load
+        and start_date == DEFAULT_HISTORICAL_START_DATE
+        and end_date is None
+    )
+
+    if dag_run is not None and (
+        getattr(dag_run, "run_type", None) == "scheduled" or is_unbounded_default
+    ):
+        today = now_fn("UTC").start_of("day")
+        return {
+            "start_date": today.subtract(days=2).to_date_string(),
+            "end_date": today.subtract(days=1).to_date_string(),
+            "initial_load": False,
+        }
+
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "initial_load": initial_load,
+    }
+
+
+def extract_archive_partitions(archives: list[dict[str, str]]) -> list[str]:
+    """Return sorted unique YYYY-MM partition keys referenced by archive descriptors."""
+    partitions: set[str] = set()
+    for item in archives:
+        csv_name = item.get("csv_filename", "")
+        match = ARCHIVE_PARTITION_PATTERN.match(csv_name)
+        if match:
+            partitions.add(match.group(1))
+    return sorted(partitions)
 
 
 def _fetch_expected_checksum(
@@ -250,6 +334,7 @@ def download_archive(
     max_extracted_bytes: int = MAX_EXTRACTED_BYTES,
 ) -> None:
     """Download, SHA-256 verify, and atomically extract a Binance Vision CSV."""
+    set_group_writable_umask()
     validate_binance_url(url)
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -432,3 +517,107 @@ def generate_file_list(
     selected_files = files if include_existing else pending_files
     logger.info("Total files to process: %s", len(selected_files))
     return selected_files
+
+
+def fetch_intraday_klines_csv(
+    *,
+    data_dir: Path = DEFAULT_DATA_DIR,
+    now_fn: Callable[[str], pendulum.DateTime] = pendulum.now,
+    urlopen_fn: Callable[..., Any] = urlopen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_retries: int = 3,
+    api_url: str = BINANCE_API_KLINES_URL,
+) -> Path | None:
+    """Fetch closed 1-second BTCUSDT candles from 00:00 UTC today up to now.
+
+    Writes an atomic 12-column headerless Binance CSV compatible with
+    batch_historical_ingest.py, returning None if no closed candles exist yet today.
+    """
+    set_group_writable_umask()
+    validate_binance_api_url(api_url)
+
+    now_utc = now_fn("UTC")
+    day_start = now_utc.start_of("day")
+    day_start_ms = int(day_start.timestamp() * 1000)
+    now_ms = int(now_utc.timestamp() * 1000)
+    end_ms = now_ms - 1000
+
+    if end_ms < day_start_ms:
+        logger.info(
+            "No closed intraday candles available yet for %s",
+            day_start.to_date_string(),
+        )
+        return None
+
+    rows: list[list[Any]] = []
+    current_start_ms = day_start_ms
+
+    while current_start_ms <= end_ms:
+        query = urlencode(
+            {
+                "symbol": SYMBOL,
+                "interval": INTERVAL,
+                "startTime": current_start_ms,
+                "endTime": end_ms,
+                "limit": KLINES_API_LIMIT,
+            }
+        )
+        request_url = f"{api_url}?{query}"
+        validate_binance_api_url(request_url)
+
+        batch: list[list[Any]] | None = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                request = Request(request_url, method="GET")
+                with urlopen_fn(request, timeout=30) as response:
+                    batch = json.loads(response.read().decode("utf-8"))
+                break
+            except HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                    sleep_fn(float(2 ** (attempt - 1)))
+                    continue
+                raise
+            except URLError:
+                if attempt < max_retries:
+                    sleep_fn(float(2 ** (attempt - 1)))
+                    continue
+                raise
+
+        if not batch:
+            break
+
+        for candle in batch:
+            if len(candle) < 12:
+                continue
+            close_time_ms = int(candle[6])
+            if close_time_ms < now_ms:
+                rows.append(candle[:12])
+
+        last_open_time_ms = int(batch[-1][0])
+        next_start_ms = last_open_time_ms + 1000
+        if next_start_ms <= current_start_ms or len(batch) < KLINES_API_LIMIT:
+            break
+        current_start_ms = next_start_ms
+
+    if not rows:
+        logger.info(
+            "No closed intraday candles returned for %s", day_start.to_date_string()
+        )
+        return None
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = (
+        data_dir / f"{SYMBOL}-{INTERVAL}-{day_start.to_date_string()}-intraday.csv"
+    )
+    temp_path = csv_path.with_name(csv_path.name + ".tmp")
+
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerows(rows)
+        temp_path.replace(csv_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+    logger.info("Wrote %s intraday candle(s) to %s", len(rows), csv_path.name)
+    return csv_path

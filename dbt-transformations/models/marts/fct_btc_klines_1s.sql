@@ -1,14 +1,54 @@
 {{
     config(
-        materialized='table',
+        materialized='incremental',
         schema='gold',
+        unique_key='fact_key',
+        incremental_strategy='merge',
         on_schema_change='append_new_columns',
+        full_refresh=(true if (target.name == 'dev' and var('trino_file_metastore_full_refresh', true)) else none),
         properties={
             "partitioned_by": "ARRAY['year_month']"
-        }
+        },
+        incremental_predicates=[
+            "DBT_INTERNAL_DEST.year_month = DBT_INTERNAL_SOURCE.year_month"
+        ]
     )
 }}
 
+{% if is_incremental() %}
+WITH watermark AS (
+    SELECT COALESCE(
+        DATE_PARSE(CAST(MAX(fact_key) AS VARCHAR), '%Y%m%d%H%i%s'),
+        TIMESTAMP '1970-01-01 00:00:00'
+    ) AS max_open_time
+    FROM {{ this }}
+),
+
+source_rows AS (
+    -- Lookback buffer of 700 seconds derived from existing fact_key watermark in {{ this }}
+    SELECT
+        s.open_time,
+        s.open_price,
+        s.high_price,
+        s.low_price,
+        s.close_price,
+        s.base_asset_volume,
+        s.quote_asset_volume,
+        s.number_of_trades,
+        s.taker_buy_base_asset_volume,
+        s.taker_buy_quote_asset_volume
+    FROM {{ ref('stg_binance_klines_1s') }} s
+    CROSS JOIN watermark w
+    WHERE s.open_time >= w.max_open_time - INTERVAL '700' SECOND
+      AND (
+          s.year > CAST(YEAR(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+          OR (
+              s.year = CAST(YEAR(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+              AND s.month >= CAST(MONTH(w.max_open_time - INTERVAL '700' SECOND) AS INTEGER)
+          )
+      )
+),
+{% else %}
 WITH source_rows AS (
     SELECT
         open_time,
@@ -23,6 +63,7 @@ WITH source_rows AS (
         taker_buy_quote_asset_volume
     FROM {{ ref('stg_binance_klines_1s') }}
 ),
+{% endif %}
 
 source_days AS (
     SELECT DISTINCT
@@ -61,7 +102,7 @@ ranked_source AS (
 ),
 
 window_input AS (
-    
+
     SELECT
         s.open_time,
         s.open_price,
@@ -79,7 +120,7 @@ window_input AS (
 
     UNION ALL
 
-    
+
     SELECT
         r.open_time,
         r.open_price,
@@ -329,4 +370,10 @@ INNER JOIN {{ ref('dim_market_regime') }} dmr
    AND dmr.spread_category = f.spread_category
    AND dmr.is_volatility_spike = f.is_volatility_spike
    AND dmr.extreme_wick_flag = f.extreme_wick_flag
+{% if is_incremental() %}
+CROSS JOIN watermark w
 WHERE f.is_output_row = TRUE
+  AND f.open_time >= w.max_open_time - INTERVAL '300' SECOND
+{% else %}
+WHERE f.is_output_row = TRUE
+{% endif %}

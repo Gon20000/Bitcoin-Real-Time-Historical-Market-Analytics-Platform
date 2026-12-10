@@ -71,6 +71,9 @@ def _install_airflow_stubs_if_missing() -> None:
             if _StubDAG.active_dag is not None:
                 _StubDAG.active_dag._tasks[task_id] = self
 
+        def __rshift__(self, downstream):
+            return downstream
+
         @classmethod
         def partial(cls, task_id: str, python_callable, **kwargs):
             partial_kwargs = {"python_callable": python_callable, **kwargs}
@@ -313,6 +316,105 @@ def test_prepare_batch_run_conf_includes_initial_load(monkeypatch, dag_module):
         "start_date": "2026-11-01",
         "end_date": "2026-11-02",
         "initial_load": True,
+    }
+
+
+def test_manual_default_run_clamps_both_generate_and_conf_to_bounded_daily_range(
+    monkeypatch, dag_module
+):
+    fixed_today = pendulum.datetime(2026, 11, 20, tz="UTC")
+    monkeypatch.setattr(dag_module.pendulum, "now", lambda tz=None: fixed_today)
+    received_params = {}
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual", conf={}),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-18",
+        "end_date": "2026-11-19",
+        "initial_load": False,
+    }
+
+    monkeypatch.setattr(
+        dag_module._extract,
+        "generate_file_list",
+        lambda ctx, **kwargs: received_params.update(ctx["params"]) or [],
+    )
+    assert dag_module.generate_file_list() == []
+    assert received_params["start_date"] == "2026-11-18"
+    assert received_params["end_date"] == "2026-11-19"
+    assert received_params["initial_load"] is False
+
+
+def test_manual_custom_range_and_scheduled_run_behavior(monkeypatch, dag_module):
+    fixed_today = pendulum.datetime(2026, 11, 20, tz="UTC")
+    monkeypatch.setattr(dag_module.pendulum, "now", lambda tz=None: fixed_today)
+
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual", conf={}),
+            "params": {
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-05",
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-05",
+        "initial_load": False,
+    }
+
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="scheduled", conf={}),
+            "params": {
+                "start_date": "2026-10-01",
+                "end_date": "2026-10-15",
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-18",
+        "end_date": "2026-11-19",
+        "initial_load": False,
+    }
+
+
+def test_triggered_run_with_conf_preserves_range(monkeypatch, dag_module):
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(
+                run_type="triggered",
+                conf={"start_date": "2026-11-01", "end_date": "2026-11-02"},
+            ),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-02",
+        "initial_load": False,
     }
 
 
