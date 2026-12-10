@@ -3,7 +3,7 @@ x-airflow-common: &airflow-common
     context: ./airflow
     dockerfile: Dockerfile
   image: btc-analytics/airflow:2.10.2-python3.11
-  user: "${AIRFLOW_UID:-50000}:0"
+  user: "${AIRFLOW_UID:-50000}:${DATA_GID:-0}"
   env_file:
     - .env
   environment:
@@ -145,7 +145,7 @@ services:
     <<: *spark-common
     container_name: btc-spark-master
     profiles: ["streaming", "batch", "orchestration", "full-stack"]
-    user: root
+    user: "0:${DATA_GID:-0}"
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
     environment:
       - SPARK_RPC_AUTHENTICATION_ENABLED=no
@@ -163,8 +163,11 @@ services:
     <<: *spark-common
     container_name: btc-spark-worker
     profiles: ["streaming", "batch", "orchestration", "full-stack"]
-    user: root
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    user: "0:${DATA_GID:-0}"
+    command:
+      - /bin/bash
+      - -c
+      - umask 0002 && mkdir -p /opt/spark/data/bronze /opt/spark/data/silver /opt/spark/data/gold /opt/spark/data/checkpoints /opt/spark/data/metastore && chgrp -R "${DATA_GID:-0}" /opt/spark/data && chmod -R u+rwX,g+rwX,o-w /opt/spark/data && find /opt/spark/data -type d -exec chmod g+s {} + && exec /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     environment:
       - SPARK_WORKER_MEMORY=${SPARK_WORKER_MEMORY:-4G}
       - SPARK_WORKER_CORES=${SPARK_WORKER_CORES:-2}
@@ -176,7 +179,7 @@ services:
     <<: *spark-common
     container_name: btc-spark-streaming
     profiles: ["streaming", "full-stack"]
-    user: root
+    user: "0:${DATA_GID:-0}"
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC: ${KAFKA_TOPIC:-prod.binance.btc_usdt_1s.v1}
@@ -185,15 +188,18 @@ services:
       - ./spark-jobs:/opt/spark/jobs
       - ./data:/opt/spark/data
       - ./data/checkpoints:/opt/spark/checkpoints
-    command: >
-      /opt/spark/bin/spark-submit
-      --master spark://spark-master:7077
-      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,io.delta:delta-spark_2.12:3.1.0
-      --conf "spark.driver.host=spark-streaming-job"
-      --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension"
-      --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
-      --conf "spark.sql.session.timeZone=UTC"
-      /opt/spark/jobs/stream_bronze_to_silver.py
+    command:
+      - /bin/bash
+      - -c
+      - >
+        umask 0002 && exec /opt/spark/bin/spark-submit
+        --master spark://spark-master:7077
+        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,io.delta:delta-spark_2.12:3.1.0
+        --conf "spark.driver.host=spark-streaming-job"
+        --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension"
+        --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
+        --conf "spark.sql.session.timeZone=UTC"
+        /opt/spark/jobs/stream_bronze_to_silver.py
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -205,15 +211,28 @@ services:
     <<: *spark-common
     container_name: btc-spark-batch-manual
     profiles: ["batch"] # On-demand CLI profile; scheduled runs are triggered by Airflow
-    user: root
-    command: >
-      /opt/spark/bin/spark-submit
-      --master spark://spark-master:7077
-      --packages io.delta:delta-spark_2.12:3.1.0
-      --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension"
-      --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
-      --conf "spark.sql.session.timeZone=UTC"
-      /opt/spark/jobs/batch_historical_ingest.py
+    user: "0:${DATA_GID:-0}"
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -eu
+        umask 0002
+        if [ "$$#" -eq 0 ] && [ -n "$${SPARK_BATCH_INPUT_FILES:-}" ]; then
+          set -- --input-files $${SPARK_BATCH_INPUT_FILES}
+        fi
+        if [ "$$#" -eq 0 ]; then
+          echo "Usage: docker compose --profile batch run --rm spark-batch-job [--initialize-empty-table | --maintain-table | --input-files <csv...>]" >&2
+          exit 2
+        fi
+        exec /opt/spark/bin/spark-submit \
+          --master spark://spark-master:7077 \
+          --driver-memory "${SPARK_DRIVER_MEMORY:-2G}" \
+          --executor-memory "${SPARK_EXECUTOR_MEMORY:-3G}" \ --packages io.delta:delta-spark_2.12:3.1.0 \ --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
+          --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
+          --conf "spark.sql.session.timeZone=UTC" \
+          /opt/spark/jobs/batch_historical_ingest.py "$$@"
+      - spark-batch-entrypoint
     depends_on:
       spark-master:
         condition: service_healthy
@@ -302,6 +321,7 @@ services:
     image: trinodb/trino:440
     container_name: btc-trino-engine
     profiles: ["analytics", "orchestration", "full-stack"]
+    user: "${TRINO_UID:-1000}:${DATA_GID:-0}"
     ports:
       - "8082:8080" # Mapped to 8082 on host to avoid conflict with Airflow (8085) and Spark (8081)
     volumes:
@@ -320,7 +340,7 @@ services:
       context: ./airflow
       dockerfile: Dockerfile
     image: btc-analytics/airflow:2.10.2-python3.11
-    user: "${AIRFLOW_UID:-50000}:0"
+    user: "${AIRFLOW_UID:-50000}:${DATA_GID:-0}"
     container_name: btc-dbt-workspace
     profiles: ["analytics", "full-stack"]
     working_dir: /opt/airflow/dbt-transformations

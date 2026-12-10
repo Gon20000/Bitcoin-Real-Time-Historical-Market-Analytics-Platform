@@ -45,6 +45,7 @@ def _install_airflow_stubs_if_missing() -> None:
             PythonOperator,
             get_current_context,
         )
+        from airflow.operators.trigger_dagrun import TriggerDagRunOperator  # noqa: F401
 
         from airflow import DAG  # noqa: F401
 
@@ -70,6 +71,9 @@ def _install_airflow_stubs_if_missing() -> None:
             if _StubDAG.active_dag is not None:
                 _StubDAG.active_dag._tasks[task_id] = self
 
+        def __rshift__(self, downstream):
+            return downstream
+
         @classmethod
         def partial(cls, task_id: str, python_callable, **kwargs):
             partial_kwargs = {"python_callable": python_callable, **kwargs}
@@ -88,6 +92,22 @@ def _install_airflow_stubs_if_missing() -> None:
 
             return _PartialBuilder()
 
+    class _StubTriggerDagRunOperator:
+        def __init__(self, task_id: str, **kwargs):
+            self.task_id = task_id
+            self.trigger_dag_id = kwargs["trigger_dag_id"]
+            self.conf = kwargs["conf"]
+            self.trigger_rule = kwargs["trigger_rule"]
+            self.upstream_task_ids = set()
+            if _StubDAG.active_dag is not None:
+                _StubDAG.active_dag._tasks[task_id] = self
+
+        def __rrshift__(self, upstream_tasks):
+            if not isinstance(upstream_tasks, list):
+                upstream_tasks = [upstream_tasks]
+            self.upstream_task_ids.update(task.task_id for task in upstream_tasks)
+            return self
+
     class _StubDAG:
         active_dag = None
 
@@ -102,6 +122,7 @@ def _install_airflow_stubs_if_missing() -> None:
             default_args=None,
             params=None,
             tags=None,
+            render_template_as_native_obj: bool = False,
         ):
             self.dag_id = dag_id
             self.description = description
@@ -115,6 +136,7 @@ def _install_airflow_stubs_if_missing() -> None:
                 for key, val in (params or {}).items()
             }
             self.tags = tags or []
+            self.render_template_as_native_obj = render_template_as_native_obj
             self._tasks: dict[str, object] = {}
 
         def __enter__(self):
@@ -145,12 +167,15 @@ def _install_airflow_stubs_if_missing() -> None:
     python_op_mod = types.ModuleType("airflow.operators.python")
     python_op_mod.PythonOperator = _StubPythonOperator
     python_op_mod.get_current_context = _stub_get_current_context
+    trigger_dagrun_mod = types.ModuleType("airflow.operators.trigger_dagrun")
+    trigger_dagrun_mod.TriggerDagRunOperator = _StubTriggerDagRunOperator
 
     sys.modules["airflow"] = airflow_mod
     sys.modules["airflow.models"] = models_mod
     sys.modules["airflow.models.param"] = param_mod
     sys.modules["airflow.operators"] = operators_mod
     sys.modules["airflow.operators.python"] = python_op_mod
+    sys.modules["airflow.operators.trigger_dagrun"] = trigger_dagrun_mod
 
 
 @pytest.fixture(scope="module")
@@ -203,6 +228,33 @@ def _set_context(monkeypatch, module, start_date: str, end_date: str | None):
     )
 
 
+def test_initial_load_conf_preserves_historical_start_date(monkeypatch, dag_module):
+    received_params = {}
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(
+                run_type="triggered",
+                conf={"initial_load": True},
+            ),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        dag_module._extract,
+        "generate_file_list",
+        lambda ctx, **kwargs: received_params.update(ctx["params"]) or [],
+    )
+
+    assert dag_module.generate_file_list() == []
+    assert received_params["start_date"] == "2017-08-17"
+
+
 def test_dag_configuration_and_tasks(dag_module):
     dag = dag_module.dag
 
@@ -212,11 +264,19 @@ def test_dag_configuration_and_tasks(dag_module):
     assert dag.schedule_interval == "0 4 * * *"
     assert dag.params["start_date"] == "2017-08-17"
     assert dag.params["end_date"] is None
+    assert dag.render_template_as_native_obj is True
     assert {"bitcoin", "binance", "historical", "backfill"}.issubset(set(dag.tags))
-    assert set(dag.task_ids) == {"generate_file_list", "download_archive"}
+    assert set(dag.task_ids) == {
+        "generate_file_list",
+        "download_archive",
+        "prepare_batch_run_conf",
+        "trigger_daily_btc_batch_and_dbt",
+    }
 
     generator = dag.get_task("generate_file_list")
     downloader = dag.get_task("download_archive")
+    prepare_conf = dag.get_task("prepare_batch_run_conf")
+    trigger = dag.get_task("trigger_daily_btc_batch_and_dbt")
 
     assert generator.python_callable is dag_module.generate_file_list
     # In Airflow 2.10.2, a dynamically mapped PythonOperator is a
@@ -228,6 +288,134 @@ def test_dag_configuration_and_tasks(dag_module):
     assert max_active_tis == 4
     assert downloader.__class__.__name__ == "MappedOperator"
     assert downloader.task_id == "download_archive"
+    assert trigger.trigger_dag_id == "daily_btc_batch_and_dbt"
+    assert prepare_conf.python_callable is dag_module.prepare_batch_run_conf
+    assert trigger.conf.task_id == prepare_conf.task_id
+    assert trigger.trigger_rule == "none_failed_min_one_success"
+    assert trigger.upstream_task_ids == {
+        "download_archive",
+        "prepare_batch_run_conf",
+    }
+
+
+def test_prepare_batch_run_conf_includes_initial_load(monkeypatch, dag_module):
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual"),
+            "params": {
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-02",
+                "initial_load": True,
+            },
+        },
+    )
+
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-02",
+        "initial_load": True,
+    }
+
+
+def test_manual_default_run_clamps_both_generate_and_conf_to_bounded_daily_range(
+    monkeypatch, dag_module
+):
+    fixed_today = pendulum.datetime(2026, 11, 20, tz="UTC")
+    monkeypatch.setattr(dag_module.pendulum, "now", lambda tz=None: fixed_today)
+    received_params = {}
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual", conf={}),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-18",
+        "end_date": "2026-11-19",
+        "initial_load": False,
+    }
+
+    monkeypatch.setattr(
+        dag_module._extract,
+        "generate_file_list",
+        lambda ctx, **kwargs: received_params.update(ctx["params"]) or [],
+    )
+    assert dag_module.generate_file_list() == []
+    assert received_params["start_date"] == "2026-11-18"
+    assert received_params["end_date"] == "2026-11-19"
+    assert received_params["initial_load"] is False
+
+
+def test_manual_custom_range_and_scheduled_run_behavior(monkeypatch, dag_module):
+    fixed_today = pendulum.datetime(2026, 11, 20, tz="UTC")
+    monkeypatch.setattr(dag_module.pendulum, "now", lambda tz=None: fixed_today)
+
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual", conf={}),
+            "params": {
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-05",
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-05",
+        "initial_load": False,
+    }
+
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="scheduled", conf={}),
+            "params": {
+                "start_date": "2026-10-01",
+                "end_date": "2026-10-15",
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-18",
+        "end_date": "2026-11-19",
+        "initial_load": False,
+    }
+
+
+def test_triggered_run_with_conf_preserves_range(monkeypatch, dag_module):
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(
+                run_type="triggered",
+                conf={"start_date": "2026-11-01", "end_date": "2026-11-02"},
+            ),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-02",
+        "initial_load": False,
+    }
 
 
 def test_file_list_uses_monthly_archives_for_previous_months(monkeypatch, dag_module):
