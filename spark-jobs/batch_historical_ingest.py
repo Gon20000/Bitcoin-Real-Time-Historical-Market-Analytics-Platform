@@ -18,7 +18,7 @@ DEFAULT_OUTPUT_DIR = os.getenv(
     "OUTPUT_DIR",
     "/opt/spark/data/silver/stg_binance_klines_1s",
 )
-SHUFFLE_PARTITIONS = max(1, int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "200")))
+SHUFFLE_PARTITIONS = max(1, int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "4")))
 MERGE_MAX_RETRIES = max(1, int(os.getenv("DELTA_MERGE_MAX_RETRIES", "3")))
 MERGE_RETRY_DELAY_SEC = max(
     1.0,
