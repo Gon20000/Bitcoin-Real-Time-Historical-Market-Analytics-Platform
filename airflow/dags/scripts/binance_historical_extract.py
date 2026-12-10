@@ -341,8 +341,14 @@ def generate_file_list(
     data_dir: Path = DEFAULT_DATA_DIR,
     now_fn: Callable[[str], pendulum.DateTime] = pendulum.now,
     urlopen_fn: Callable[..., Any] = urlopen,
+    include_existing: bool = False,
 ) -> list[dict[str, str]]:
-    """Build the ordered list of monthly and daily archives for the requested range."""
+    """Build archive inputs for a date range.
+
+    By default, return only archives that still need downloading. Set
+    include_existing=True for ingestion DAGs that must replay already downloaded
+    CSVs after a failed or repeated Spark run.
+    """
     params = context["params"]
 
     today = now_fn("UTC").start_of("day")
@@ -423,6 +429,6 @@ def generate_file_list(
             data_dir=data_dir,
         )
     ]
-    logger.info("Total files to process: %s", len(pending_files))
-
-    return pending_files
+    selected_files = files if include_existing else pending_files
+    logger.info("Total files to process: %s", len(selected_files))
+    return selected_files

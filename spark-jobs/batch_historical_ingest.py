@@ -1,20 +1,67 @@
-"""PySpark Batch Ingestion & Cleaning Job.
+"""PySpark batch ingestion and cleaning for Binance BTCUSDT klines."""
 
-Ingests raw Binance Vision historical CSV files,
-standardizes schema, timestamps, and precision,
-and writes partitioned Delta Lake tables into Silver layer.
-"""
+from __future__ import annotations
 
+import argparse
 import os
 import sys
+import time
 
+from delta.tables import DeltaTable  # pyright: ignore[reportMissingImports]
+from pyspark import StorageLevel  # pyright: ignore[reportMissingImports]
 from pyspark.sql import DataFrame, SparkSession  # pyright: ignore[reportMissingImports]
 from pyspark.sql import functions as F  # pyright: ignore[reportMissingImports]
 from pyspark.sql import types as T  # pyright: ignore[reportMissingImports]
 
 
+DEFAULT_OUTPUT_DIR = os.getenv(
+    "OUTPUT_DIR",
+    "/opt/spark/data/silver/stg_binance_klines_1s",
+)
+SHUFFLE_PARTITIONS = max(1, int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "200")))
+MERGE_MAX_RETRIES = max(1, int(os.getenv("DELTA_MERGE_MAX_RETRIES", "3")))
+MERGE_RETRY_DELAY_SEC = max(
+    1.0,
+    float(os.getenv("DELTA_MERGE_RETRY_DELAY_SEC", "3")),
+)
+
+RAW_CSV_SCHEMA = T.StructType(
+    [
+        T.StructField("open_time", T.LongType(), nullable=True),
+        T.StructField("open_price", T.StringType(), nullable=True),
+        T.StructField("high_price", T.StringType(), nullable=True),
+        T.StructField("low_price", T.StringType(), nullable=True),
+        T.StructField("close_price", T.StringType(), nullable=True),
+        T.StructField("base_asset_volume", T.StringType(), nullable=True),
+        T.StructField("close_time", T.LongType(), nullable=True),
+        T.StructField("quote_asset_volume", T.StringType(), nullable=True),
+        T.StructField("number_of_trades", T.LongType(), nullable=True),
+        T.StructField("taker_buy_base_volume", T.StringType(), nullable=True),
+        T.StructField("taker_buy_quote_volume", T.StringType(), nullable=True),
+        T.StructField("ignore", T.StringType(), nullable=True),
+    ]
+)
+
+SILVER_COLUMNS = [
+    "open_time",
+    "open_price",
+    "high_price",
+    "low_price",
+    "close_price",
+    "base_asset_volume",
+    "close_time",
+    "quote_asset_volume",
+    "number_of_trades",
+    "taker_buy_base_asset_volume",
+    "taker_buy_quote_asset_volume",
+    "is_candle_closed",
+    "year",
+    "month",
+]
+
+
 def get_spark_session() -> SparkSession:
-    """Initialize and configure a Delta Lake-enabled SparkSession."""
+    """Create a UTC Delta-enabled Spark session."""
     return (
         SparkSession.builder.appName("Binance_Historical_Batch_Ingest")
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
@@ -22,12 +69,8 @@ def get_spark_session() -> SparkSession:
             "spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
-        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
         .config("spark.sql.session.timeZone", "UTC")
-        .config(
-            "spark.sql.shuffle.partitions",
-            os.getenv("SPARK_SHUFFLE_PARTITIONS", "8"),
-        )
+        .config("spark.sql.shuffle.partitions", str(SHUFFLE_PARTITIONS))
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
         .config("spark.databricks.delta.optimizeWrite.enabled", "true")
@@ -35,76 +78,112 @@ def get_spark_session() -> SparkSession:
     )
 
 
-# Raw Schema for Binance Vision 1s historical CSV files (no header row)
-RAW_CSV_SCHEMA = T.StructType(
-    [
-        T.StructField("open_time", T.LongType(), nullable=False),
-        T.StructField("open_price", T.StringType(), nullable=False),
-        T.StructField("high_price", T.StringType(), nullable=False),
-        T.StructField("low_price", T.StringType(), nullable=False),
-        T.StructField("close_price", T.StringType(), nullable=False),
-        T.StructField("base_asset_volume", T.StringType(), nullable=False),
-        T.StructField("close_time", T.LongType(), nullable=False),
-        T.StructField("quote_asset_volume", T.StringType(), nullable=False),
-        T.StructField("number_of_trades", T.LongType(), nullable=False),
-        T.StructField("taker_buy_base_volume", T.StringType(), nullable=False),
-        T.StructField("taker_buy_quote_volume", T.StringType(), nullable=False),
-        T.StructField("ignore", T.StringType(), nullable=True),
-    ]
-)
+def parse_args() -> argparse.Namespace:
+    """Parse explicit input paths and the one-time table initialization option."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-path", default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--input-files",
+        nargs="+",
+        help="Explicit CSV files to ingest. The bronze directory is never scanned implicitly.",
+    )
+    parser.add_argument(
+        "--initialize-empty-table",
+        action="store_true",
+        help="Create the empty partitioned Delta table, then exit. Run before starting writers.",
+    )
+    parser.add_argument(
+        "--initial-load",
+        action="store_true",
+        help="Bulk append into an already initialized, empty Delta table.",
+    )
+    return parser.parse_args()
 
-DEFAULT_INPUT_DIR = os.getenv("INPUT_DIR", "/opt/spark/data/bronze/historical")
-DEFAULT_OUTPUT_DIR = os.getenv(
-    "OUTPUT_DIR", "/opt/spark/data/silver/stg_binance_klines_1s"
-)
+
+def initialize_empty_silver_table(spark: SparkSession, output_path: str) -> None:
+    """Create the empty partitioned table once, before starting any writers."""
+    if DeltaTable.isDeltaTable(spark, output_path):
+        print(f"[INFO] Silver Delta table already exists: {output_path}")
+        return
+
+    schema = T.StructType(
+        [
+            T.StructField("open_time", T.TimestampType(), nullable=True),
+            T.StructField("open_price", T.DecimalType(18, 8), nullable=True),
+            T.StructField("high_price", T.DecimalType(18, 8), nullable=True),
+            T.StructField("low_price", T.DecimalType(18, 8), nullable=True),
+            T.StructField("close_price", T.DecimalType(18, 8), nullable=True),
+            T.StructField("base_asset_volume", T.DecimalType(18, 8), nullable=True),
+            T.StructField("close_time", T.TimestampType(), nullable=True),
+            T.StructField("quote_asset_volume", T.DecimalType(18, 8), nullable=True),
+            T.StructField("number_of_trades", T.LongType(), nullable=True),
+            T.StructField(
+                "taker_buy_base_asset_volume",
+                T.DecimalType(18, 8),
+                nullable=True,
+            ),
+            T.StructField(
+                "taker_buy_quote_asset_volume",
+                T.DecimalType(18, 8),
+                nullable=True,
+            ),
+            T.StructField("is_candle_closed", T.BooleanType(), nullable=True),
+            T.StructField("year", T.IntegerType(), nullable=True),
+            T.StructField("month", T.IntegerType(), nullable=True),
+        ]
+    )
+    (
+        spark.createDataFrame([], schema)
+        .write.format("delta")
+        .mode("errorifexists")
+        .partitionBy("year", "month")
+        .save(output_path)
+    )
+    print(f"[INFO] Initialized empty Silver Delta table: {output_path}")
 
 
 def transform_to_silver(raw_df: DataFrame) -> DataFrame:
-    """Standardize timestamps, types, validation, and partitions for Silver."""
+    """Normalize timestamps and types, validate rows, and derive partitions."""
     decimal_type = T.DecimalType(18, 8)
 
-    # 1. Standardize 16-digit (micro) and 13-digit (milli) epochs to 10-digit UTC seconds
-    cleaned_df = (
-        raw_df.withColumn(
-            "open_time_sec",
-            F.when(
-                F.col("open_time") >= 100_000_000_000_000,
-                (F.col("open_time") / 1_000_000).cast(T.LongType()),
-            )
-            .when(
-                F.col("open_time") >= 100_000_000_000,
-                (F.col("open_time") / 1_000).cast(T.LongType()),
-            )
-            .otherwise(F.col("open_time")),
+    open_time_sec = (
+        F.when(
+            F.col("open_time") >= 100_000_000_000_000,
+            F.expr("open_time DIV 1000000"),
         )
-        .withColumn(
-            "close_time_sec",
-            F.when(
-                F.col("close_time") >= 100_000_000_000_000,
-                (F.col("close_time") / 1_000_000).cast(T.LongType()),
-            )
-            .when(
-                F.col("close_time") >= 100_000_000_000,
-                (F.col("close_time") / 1_000).cast(T.LongType()),
-            )
-            .otherwise(F.col("close_time")),
+        .when(
+            F.col("open_time") >= 100_000_000_000,
+            F.expr("open_time DIV 1000"),
         )
-        .withColumn("open_time", F.timestamp_seconds("open_time_sec"))
-        .withColumn("close_time", F.timestamp_seconds(F.col("close_time_sec") + 1))
+        .otherwise(F.col("open_time"))
+    )
+    close_time_sec = (
+        F.when(
+            F.col("close_time") >= 100_000_000_000_000,
+            F.expr("close_time DIV 1000000"),
+        )
+        .when(
+            F.col("close_time") >= 100_000_000_000,
+            F.expr("close_time DIV 1000"),
+        )
+        .otherwise(F.col("close_time"))
     )
 
-    # 2. Enforce DECIMAL(18, 8) and align field names with Gold layer contracts
     silver_df = (
-        cleaned_df.withColumn("open_price", F.col("open_price").cast(decimal_type))
+        raw_df.withColumn("open_time_sec", open_time_sec.cast(T.LongType()))
+        .withColumn("close_time_sec", close_time_sec.cast(T.LongType()))
+        .withColumn("open_time", F.timestamp_seconds("open_time_sec"))
+        # Binance close timestamps are inclusive; Silver uses the next-second boundary.
+        .withColumn(
+            "close_time",
+            F.timestamp_seconds(F.col("close_time_sec") + 1),
+        )
+        .withColumn("open_price", F.col("open_price").cast(decimal_type))
         .withColumn("high_price", F.col("high_price").cast(decimal_type))
         .withColumn("low_price", F.col("low_price").cast(decimal_type))
         .withColumn("close_price", F.col("close_price").cast(decimal_type))
-        .withColumn(
-            "base_asset_volume", F.col("base_asset_volume").cast(decimal_type)
-        )
-        .withColumn(
-            "quote_asset_volume", F.col("quote_asset_volume").cast(decimal_type)
-        )
+        .withColumn("base_asset_volume", F.col("base_asset_volume").cast(decimal_type))
+        .withColumn("quote_asset_volume", F.col("quote_asset_volume").cast(decimal_type))
         .withColumn(
             "taker_buy_base_asset_volume",
             F.col("taker_buy_base_volume").cast(decimal_type),
@@ -114,97 +193,200 @@ def transform_to_silver(raw_df: DataFrame) -> DataFrame:
             F.col("taker_buy_quote_volume").cast(decimal_type),
         )
         .withColumn("is_candle_closed", F.lit(True))
+        .withColumn("year", F.year("open_time"))
+        .withColumn("month", F.month("open_time"))
     )
 
-    # 3. Derive partition columns
-    silver_df = silver_df.withColumn("year", F.year("open_time")).withColumn(
-        "month", F.month("open_time")
-    )
-
-    # 4. Rigorous data quality filtering, deduplication, and partition-local sorting
-    validation_filter = (
+    valid = (
         F.col("open_time").isNotNull()
+        & F.col("close_time").isNotNull()
+        & (F.col("close_time") > F.col("open_time"))
+        & F.col("open_price").isNotNull()
         & (F.col("open_price") > 0)
+        & F.col("high_price").isNotNull()
+        & (F.col("high_price") > 0)
+        & F.col("low_price").isNotNull()
+        & (F.col("low_price") > 0)
+        & F.col("close_price").isNotNull()
         & (F.col("close_price") > 0)
+        & (F.col("high_price") >= F.greatest("open_price", "close_price"))
+        & (F.col("low_price") <= F.least("open_price", "close_price"))
         & (F.col("high_price") >= F.col("low_price"))
+        & F.col("base_asset_volume").isNotNull()
         & (F.col("base_asset_volume") >= 0)
+        & F.col("quote_asset_volume").isNotNull()
+        & (F.col("quote_asset_volume") >= 0)
+        & F.col("number_of_trades").isNotNull()
+        & (F.col("number_of_trades") >= 0)
+        & F.col("taker_buy_base_asset_volume").isNotNull()
+        & (F.col("taker_buy_base_asset_volume") >= 0)
+        & (F.col("taker_buy_base_asset_volume") <= F.col("base_asset_volume"))
+        & F.col("taker_buy_quote_asset_volume").isNotNull()
+        & (F.col("taker_buy_quote_asset_volume") >= 0)
+        & (F.col("taker_buy_quote_asset_volume") <= F.col("quote_asset_volume"))
     )
 
-    silver_df = (
-        silver_df.filter(validation_filter)
+    # Monthly archives are preferred over overlapping daily archives by the extractor.
+    # Dedup remains a final guard for repeated timestamps in explicitly supplied files.
+    return (
+        silver_df.filter(valid)
         .dropDuplicates(["open_time"])
-        # Hash by timestamp as well as storage partition keys: hashing only by
-        # year/month creates at most one Spark task per month and starves workers.
-        .repartition(
-            int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "8")),
-            "year",
-            "month",
-            "open_time",
-        )
+        .repartition(SHUFFLE_PARTITIONS, "year", "month", "open_time")
         .sortWithinPartitions("open_time")
+        .select(SILVER_COLUMNS)
     )
 
-    # 5. Enforce explicit column order
-    final_columns = [
-        "open_time",
-        "open_price",
-        "high_price",
-        "low_price",
-        "close_price",
-        "base_asset_volume",
-        "close_time",
-        "quote_asset_volume",
-        "number_of_trades",
-        "taker_buy_base_asset_volume",
-        "taker_buy_quote_asset_volume",
-        "is_candle_closed",
-        "year",
-        "month",
-    ]
 
-    return silver_df.select(final_columns)
+def _is_concurrent_delta_conflict(exc: Exception) -> bool:
+    """Return whether an exception appears to be a transient Delta write conflict."""
+    markers = (
+        "ConcurrentAppendException",
+        "ConcurrentWriteException",
+        "ConcurrentDeleteReadException",
+        "ConcurrentDeleteDeleteException",
+        "ConcurrentTransactionException",
+        "MetadataChangedException",
+        "ProtocolChangedException",
+        "DELTA_CONCURRENT",
+    )
+    return any(marker in f"{type(exc).__name__}: {exc}" for marker in markers)
+
+
+def write_initial_silver_load(df: DataFrame, output_path: str) -> None:
+    """Bulk append the one-time historical load to an initialized empty Delta table."""
+    spark = df.sparkSession
+    if not DeltaTable.isDeltaTable(spark, output_path):
+        raise RuntimeError(
+            f"Silver Delta table does not exist at {output_path}. "
+            "Initialize it before running --initial-load."
+        )
+
+    target = DeltaTable.forPath(spark, output_path)
+    if target.toDF().limit(1).count() != 0:
+        raise RuntimeError(
+            "--initial-load requires an empty Silver table. "
+            "Use the normal MERGE mode for subsequent ingestion."
+        )
+
+    # Initial bulk loads avoid MERGE's target matching and rewrite overhead.
+    df.write.format("delta").mode("append").save(output_path)
+    print("[INFO] Initial historical data appended to Silver.")
 
 
 def write_to_silver_delta(df: DataFrame, output_path: str) -> None:
-    """Persist clean dataset to partitioned Delta Lake with dynamic overwrite."""
-    (
-        df.write.format("delta")
-        .mode("overwrite")
-        .option("partitionOverwriteMode", "dynamic")
-        .partitionBy("year", "month")
-        .save(output_path)
-    )
+    """Merge only source partitions and retry transient Delta transaction conflicts."""
+    spark = df.sparkSession
+    if not DeltaTable.isDeltaTable(spark, output_path):
+        raise RuntimeError(
+            f"Silver Delta table does not exist at {output_path}. "
+            "Run once with --initialize-empty-table before starting writers."
+        )
+
+    # This path is intended for bounded daily/backfill batches, not the full history.
+    cached_df = df.persist(StorageLevel.MEMORY_AND_DISK)
+    try:
+        partitions = [
+            (int(row["year"]), int(row["month"]))
+            for row in cached_df.select("year", "month").distinct().collect()
+            if row["year"] is not None and row["month"] is not None
+        ]
+        if not partitions:
+            print("[INFO] No valid Silver rows; nothing to merge.")
+            return
+
+        partition_predicates = " OR ".join(
+            f"(target.year = {year} AND target.month = {month})"
+            for year, month in partitions
+        )
+        merge_condition = (
+            f"({partition_predicates}) "
+            "AND target.open_time = source.open_time "
+            "AND target.year = source.year "
+            "AND target.month = source.month"
+        )
+        changed_condition = " OR ".join(
+            f"NOT (target.{column} <=> source.{column})"
+            for column in SILVER_COLUMNS
+        )
+
+        for attempt in range(1, MERGE_MAX_RETRIES + 1):
+            try:
+                target_table = DeltaTable.forPath(spark, output_path)
+                (
+                    target_table.alias("target")
+                    .merge(cached_df.alias("source"), merge_condition)
+                    .whenMatchedUpdateAll(condition=changed_condition)
+                    .whenNotMatchedInsertAll()
+                    .execute()
+                )
+                print(
+                    f"[INFO] Silver MERGE completed for {len(partitions)} "
+                    "source partition(s)."
+                )
+                return
+            except Exception as exc:
+                if (
+                    attempt < MERGE_MAX_RETRIES
+                    and _is_concurrent_delta_conflict(exc)
+                ):
+                    delay = MERGE_RETRY_DELAY_SEC * (2 ** (attempt - 1))
+                    print(
+                        f"[WARN] Delta conflict on attempt "
+                        f"{attempt}/{MERGE_MAX_RETRIES}; retrying in {delay:.1f}s."
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+    finally:
+        cached_df.unpersist()
 
 
 def main() -> None:
-    """Execute single-pass historical batch ingestion pipeline."""
-    input_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_INPUT_DIR
-    output_path = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_OUTPUT_DIR
+    """Run explicit CSV ingestion in bulk-initialization or bounded MERGE mode."""
+    args = parse_args()
+    if args.initialize_empty_table and (args.input_files or args.initial_load):
+        raise ValueError(
+            "--initialize-empty-table cannot be combined with input files or --initial-load."
+        )
+    if not args.initialize_empty_table and not args.input_files:
+        raise ValueError(
+            "--input-files is required. The job will not scan the Bronze directory implicitly."
+        )
+    if args.initial_load and not args.input_files:
+        raise ValueError("--initial-load requires --input-files.")
 
-    print("[INFO] Initializing PySpark Batch Ingestion Pipeline...")
-    print(f"[INFO] Input directory:  {input_path}")
-    print(f"[INFO] Output directory: {output_path}")
+    invalid_files = [
+        path for path in (args.input_files or []) if not path.lower().endswith(".csv")
+    ]
+    if invalid_files:
+        raise ValueError(f"Only CSV inputs are supported. Invalid paths: {invalid_files}")
 
     spark = None
     try:
         spark = get_spark_session()
         spark.sparkContext.setLogLevel("WARN")
 
-        csv_wildcard = os.path.join(input_path, "*.csv")
-        print(f"[INFO] Reading historical CSV files from: {csv_wildcard}")
-        raw_df = spark.read.format("csv").schema(RAW_CSV_SCHEMA).load(csv_wildcard)
+        if args.initialize_empty_table:
+            initialize_empty_silver_table(spark, args.output_path)
+            return
 
-        # Single-pass execution: transform and persist without intermediate actions
-        print("[INFO] Applying Silver transformations and persisting to Delta Lake...")
+        print(f"[INFO] Reading {len(args.input_files)} explicitly selected CSV file(s).")
+        print(f"[INFO] Silver Delta path: {args.output_path}")
+        raw_df = (
+            spark.read.format("csv")
+            .schema(RAW_CSV_SCHEMA)
+            .load(args.input_files)
+        )
         silver_df = transform_to_silver(raw_df)
-        write_to_silver_delta(silver_df, output_path)
 
-        print("[INFO] Batch ingestion and cleaning completed successfully! [DONE]")
-
-    except Exception as e:
-        print(f"[ERROR] Pipeline execution failed: {e}", file=sys.stderr)
-        sys.exit(1)
-
+        if args.initial_load:
+            write_initial_silver_load(silver_df, args.output_path)
+        else:
+            write_to_silver_delta(silver_df, args.output_path)
+        print("[INFO] Silver ingestion completed successfully.")
+    except Exception as exc:
+        print(f"[ERROR] Silver ingestion failed: {exc}", file=sys.stderr)
+        raise
     finally:
         if spark is not None:
             print("[INFO] Shutting down Spark session...")

@@ -6,8 +6,8 @@ from urllib.request import urlopen
 
 import pendulum
 from airflow.models.param import Param
-from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.operators.python import PythonOperator, get_current_context
+from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 
 from airflow import DAG
 
@@ -39,10 +39,44 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
     )
 
 
+def prepare_batch_run_conf() -> dict[str, str | bool | None]:
+    """Pass the same bounded date range to the downstream ingestion DAG."""
+    ctx = get_current_context()
+    dag_run = ctx.get("dag_run")
+    params = dict(ctx.get("params") or {})
+
+    if dag_run and dag_run.run_type == "manual":
+        return {
+            "start_date": params.get("start_date", "2017-08-17"),
+            "end_date": params.get("end_date"),
+            "initial_load": bool(params.get("initial_load", False)),
+        }
+
+    today = pendulum.now("UTC").start_of("day")
+    return {
+        "start_date": today.subtract(days=2).to_date_string(),
+        "end_date": today.subtract(days=1).to_date_string(),
+        "initial_load": False,
+    }
+
+
 def generate_file_list() -> list[dict[str, str]]:
     """Build the ordered list of monthly and daily archives for the requested range."""
+    ctx = get_current_context()
+    dag_run = ctx.get("dag_run")
+    params = dict(ctx.get("params") or {})
+
+    # في التشغيل المجدول، نتجنب البدء بـ 2017-08-17 لتفادي backfill ضخم غير مقصود
+    if (
+        dag_run
+        and dag_run.run_type != "manual"
+        and params.get("start_date") == "2017-08-17"
+    ):
+        params["start_date"] = pendulum.now("UTC").subtract(days=2).to_date_string()
+
+    patched_ctx = {**ctx, "params": params}
     return _extract.generate_file_list(
-        get_current_context(),
+        patched_ctx,
         data_dir=DATA_DIR,
         now_fn=pendulum.now,
         urlopen_fn=urlopen,
@@ -73,6 +107,14 @@ with DAG(
             type=["null", "string"],
             format="date",
         ),
+        "initial_load": Param(
+            False,
+            type="boolean",
+            description=(
+                "Use the one-time bulk append path. Silver must already be "
+                "initialized and empty."
+            ),
+        ),
     },
     render_template_as_native_obj=True,
     tags=["bitcoin", "binance", "historical", "backfill"],
@@ -88,14 +130,20 @@ with DAG(
         max_active_tis_per_dag=4,
     ).expand(op_kwargs=file_list.output)
 
-    trigger_batch_processing = TriggerDagRunOperator(
-        task_id="trigger_batch_processing",
-        trigger_dag_id="daily_btc_batch_and_dbt",
-        conf={
-            "start_date": "{{ params.start_date }}",
-            "end_date": "{{ params.end_date }}",
-        },
-        trigger_rule="none_failed_min_one_success",
+    prepare_downstream_conf = PythonOperator(
+        task_id="prepare_batch_run_conf",
+        python_callable=prepare_batch_run_conf,
     )
 
-    [file_list, download_tasks] >> trigger_batch_processing
+    trigger_batch_dbt = TriggerDagRunOperator(
+        task_id="trigger_daily_btc_batch_and_dbt",
+        trigger_dag_id="daily_btc_batch_and_dbt",
+        conf=prepare_downstream_conf.output,
+        trigger_rule="none_failed_min_one_success",
+        wait_for_completion=False,
+        poke_interval=30,
+        reset_dag_run=False,
+    )
+
+    file_list >> download_tasks
+    [download_tasks, prepare_downstream_conf] >> trigger_batch_dbt

@@ -8,6 +8,7 @@ Guardrails: Verb-first task IDs, UTC timezone alignment, PEP 8 compliance.
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -77,6 +78,7 @@ def generate_file_list() -> list[dict[str, str]]:
         data_dir=DATA_DIR,
         now_fn=pendulum.now,
         urlopen_fn=urlopen,
+        include_existing=True,
     )
 
 
@@ -90,6 +92,47 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
         urlopen_fn=urlopen,
         max_extracted_bytes=MAX_EXTRACTED_BYTES,
     )
+
+
+def run_spark_historical_ingest() -> None:
+    """Submit only the CSV files planned for this Airflow run."""
+    context = get_current_context()
+    archives = context["ti"].xcom_pull(task_ids="generate_file_list") or []
+    input_files = [str(DATA_DIR / item["csv_filename"]) for item in archives]
+
+    if not input_files:
+        print("[INFO] No archive files selected; skipping Spark ingestion.")
+        return
+
+    command = [
+        os.getenv("SPARK_SUBMIT_BIN", "/opt/spark/bin/spark-submit"),
+        "--master",
+        os.getenv(
+            "SPARK_MASTER_URL",
+            os.getenv("AIRFLOW_CONN_SPARK_DEFAULT", "spark://spark-master:7077"),
+        ),
+        "--driver-memory",
+        os.getenv("SPARK_DRIVER_MEMORY", "2G"),
+        "--executor-memory",
+        os.getenv("SPARK_EXECUTOR_MEMORY", "3G"),
+        "--packages",
+        "io.delta:delta-spark_2.12:3.1.0",
+        "--conf",
+        "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension",
+        "--conf",
+        "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        "--conf",
+        "spark.sql.session.timeZone=UTC",
+        "--conf",
+        f"spark.driver.host={os.getenv('SPARK_DRIVER_HOST') or socket.gethostbyname(socket.gethostname())}",
+        "/opt/airflow/spark-jobs/batch_historical_ingest.py",
+    ]
+
+    if context.get("params", {}).get("initial_load", False):
+        command.append("--initial-load")
+
+    command.extend(["--input-files", *input_files])
+    subprocess.check_call(command)
 
 
 def register_silver_delta_table() -> None:
@@ -124,6 +167,14 @@ with DAG(
             type=["null", "string"],
             format="date",
         ),
+        "initial_load": Param(
+            False,
+            type="boolean",
+            description=(
+                "Use the one-time bulk append path. Silver must already be "
+                "initialized and empty."
+            ),
+        ),
     },
     tags=[
         "btc",
@@ -154,27 +205,11 @@ with DAG(
         max_active_tis_per_dag=4,
     ).expand(op_kwargs=generate_file_list_task.output)
 
-    trigger_spark_historical_ingest = BashOperator(
+    trigger_spark_historical_ingest = PythonOperator(
         task_id="trigger_spark_historical_ingest",
         # Allow Spark to proceed when download_archive is skipped (0 pending files).
         trigger_rule="none_failed_min_one_success",
-        bash_command=(
-            "if command -v /opt/spark/bin/spark-submit >/dev/null 2>&1; then "
-            "/opt/spark/bin/spark-submit "
-            "--master ${SPARK_MASTER_URL:-${AIRFLOW_CONN_SPARK_DEFAULT:-spark://spark-master:7077}} "
-            "--driver-memory ${SPARK_DRIVER_MEMORY:-2G} "
-            "--executor-memory ${SPARK_EXECUTOR_MEMORY:-3G} "
-            "--packages io.delta:delta-spark_2.12:3.1.0 "
-            "--conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension "
-            "--conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog "
-            "--conf spark.sql.session.timeZone=UTC "
-            "--conf spark.driver.host=${SPARK_DRIVER_HOST:-$(hostname -i)} "
-            "/opt/airflow/spark-jobs/batch_historical_ingest.py; "
-            "else "
-            "echo 'ERROR: /opt/spark/bin/spark-submit client not found. Cannot submit batch historical ingest.' >&2; "
-            "exit 1; "
-            "fi"
-        ),
+        python_callable=run_spark_historical_ingest,
     )
 
     register_trino_silver_table = PythonOperator(
