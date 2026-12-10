@@ -239,7 +239,7 @@ def test_dag_configuration_and_tasks(dag_module):
     assert set(dag.task_ids) == {
         "generate_file_list",
         "download_archive",
-        "trigger_batch_processing",
+        "trigger_daily_btc_batch_and_dbt",
     }
 
     generator = dag.get_task("generate_file_list")
