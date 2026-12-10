@@ -231,7 +231,7 @@ def transform_to_silver(raw_df: DataFrame) -> DataFrame:
     return (
         silver_df.filter(valid)
         .dropDuplicates(["open_time"])
-        .repartition(SHUFFLE_PARTITIONS, "year", "month", "open_time")
+.repartition("year", "month")
         .sortWithinPartitions("open_time")
         .select(SILVER_COLUMNS)
     )
