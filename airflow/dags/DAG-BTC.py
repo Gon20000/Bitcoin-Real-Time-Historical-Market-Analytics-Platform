@@ -6,6 +6,7 @@ from urllib.request import urlopen
 
 import pendulum
 from airflow.models.param import Param
+from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.operators.python import PythonOperator, get_current_context
 
 from airflow import DAG
@@ -73,6 +74,7 @@ with DAG(
             format="date",
         ),
     },
+    render_template_as_native_obj=True,
     tags=["bitcoin", "binance", "historical", "backfill"],
 ) as dag:
     file_list = PythonOperator(
@@ -85,3 +87,15 @@ with DAG(
         python_callable=download_archive,
         max_active_tis_per_dag=4,
     ).expand(op_kwargs=file_list.output)
+
+    trigger_batch_processing = TriggerDagRunOperator(
+        task_id="trigger_batch_processing",
+        trigger_dag_id="daily_btc_batch_and_dbt",
+        conf={
+            "start_date": "{{ params.start_date }}",
+            "end_date": "{{ params.end_date }}",
+        },
+        trigger_rule="none_failed_min_one_success",
+    )
+
+    [file_list, download_tasks] >> trigger_batch_processing

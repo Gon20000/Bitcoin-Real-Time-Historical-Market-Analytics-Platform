@@ -45,6 +45,7 @@ def _install_airflow_stubs_if_missing() -> None:
             PythonOperator,
             get_current_context,
         )
+        from airflow.operators.trigger_dagrun import TriggerDagRunOperator  # noqa: F401
 
         from airflow import DAG  # noqa: F401
 
@@ -88,6 +89,22 @@ def _install_airflow_stubs_if_missing() -> None:
 
             return _PartialBuilder()
 
+    class _StubTriggerDagRunOperator:
+        def __init__(self, task_id: str, **kwargs):
+            self.task_id = task_id
+            self.trigger_dag_id = kwargs["trigger_dag_id"]
+            self.conf = kwargs["conf"]
+            self.trigger_rule = kwargs["trigger_rule"]
+            self.upstream_task_ids = set()
+            if _StubDAG.active_dag is not None:
+                _StubDAG.active_dag._tasks[task_id] = self
+
+        def __rrshift__(self, upstream_tasks):
+            if not isinstance(upstream_tasks, list):
+                upstream_tasks = [upstream_tasks]
+            self.upstream_task_ids.update(task.task_id for task in upstream_tasks)
+            return self
+
     class _StubDAG:
         active_dag = None
 
@@ -102,6 +119,7 @@ def _install_airflow_stubs_if_missing() -> None:
             default_args=None,
             params=None,
             tags=None,
+            render_template_as_native_obj: bool = False,
         ):
             self.dag_id = dag_id
             self.description = description
@@ -115,6 +133,7 @@ def _install_airflow_stubs_if_missing() -> None:
                 for key, val in (params or {}).items()
             }
             self.tags = tags or []
+            self.render_template_as_native_obj = render_template_as_native_obj
             self._tasks: dict[str, object] = {}
 
         def __enter__(self):
@@ -145,12 +164,15 @@ def _install_airflow_stubs_if_missing() -> None:
     python_op_mod = types.ModuleType("airflow.operators.python")
     python_op_mod.PythonOperator = _StubPythonOperator
     python_op_mod.get_current_context = _stub_get_current_context
+    trigger_dagrun_mod = types.ModuleType("airflow.operators.trigger_dagrun")
+    trigger_dagrun_mod.TriggerDagRunOperator = _StubTriggerDagRunOperator
 
     sys.modules["airflow"] = airflow_mod
     sys.modules["airflow.models"] = models_mod
     sys.modules["airflow.models.param"] = param_mod
     sys.modules["airflow.operators"] = operators_mod
     sys.modules["airflow.operators.python"] = python_op_mod
+    sys.modules["airflow.operators.trigger_dagrun"] = trigger_dagrun_mod
 
 
 @pytest.fixture(scope="module")
@@ -212,11 +234,17 @@ def test_dag_configuration_and_tasks(dag_module):
     assert dag.schedule_interval == "0 4 * * *"
     assert dag.params["start_date"] == "2017-08-17"
     assert dag.params["end_date"] is None
+    assert dag.render_template_as_native_obj is True
     assert {"bitcoin", "binance", "historical", "backfill"}.issubset(set(dag.tags))
-    assert set(dag.task_ids) == {"generate_file_list", "download_archive"}
+    assert set(dag.task_ids) == {
+        "generate_file_list",
+        "download_archive",
+        "trigger_batch_processing",
+    }
 
     generator = dag.get_task("generate_file_list")
     downloader = dag.get_task("download_archive")
+    trigger = dag.get_task("trigger_batch_processing")
 
     assert generator.python_callable is dag_module.generate_file_list
     # In Airflow 2.10.2, a dynamically mapped PythonOperator is a
@@ -228,6 +256,13 @@ def test_dag_configuration_and_tasks(dag_module):
     assert max_active_tis == 4
     assert downloader.__class__.__name__ == "MappedOperator"
     assert downloader.task_id == "download_archive"
+    assert trigger.trigger_dag_id == "daily_btc_batch_and_dbt"
+    assert trigger.conf == {
+        "start_date": "{{ params.start_date }}",
+        "end_date": "{{ params.end_date }}",
+    }
+    assert trigger.trigger_rule == "none_failed_min_one_success"
+    assert trigger.upstream_task_ids == {"generate_file_list", "download_archive"}
 
 
 def test_file_list_uses_monthly_archives_for_previous_months(monkeypatch, dag_module):
