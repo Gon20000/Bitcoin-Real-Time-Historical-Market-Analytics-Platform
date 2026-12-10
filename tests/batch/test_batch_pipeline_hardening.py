@@ -481,3 +481,111 @@ def test_daily_dag_vacuum_runs_weekly_or_when_forced(monkeypatch, daily_dag_modu
         )
         is True
     )
+
+
+def _load_register_trino_module(monkeypatch):
+    trino_mod = types.ModuleType("trino")
+    trino_mod.dbapi = types.SimpleNamespace(connect=lambda **kwargs: None)
+    monkeypatch.setitem(sys.modules, "trino", trino_mod)
+    return _load_module_with_stubs(
+        "register_trino_silver_under_test",
+        REPO_ROOT / "airflow" / "dags" / "scripts" / "register_trino_silver.py",
+        {},
+    )
+
+
+def test_register_trino_silver_uses_standard_schema_locations(monkeypatch):
+    register_mod = _load_register_trino_module(monkeypatch)
+    executed_sql: list[str] = []
+
+    class _FakeCursor:
+        def execute(self, sql: str) -> None:
+            executed_sql.append(sql)
+
+        def fetchall(self):
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def close(self) -> None:
+            pass
+
+    for env_key in (
+        "TRINO_CATALOG",
+        "TRINO_SILVER_SCHEMA",
+        "TRINO_GOLD_SCHEMA",
+        "SILVER_SCHEMA_LOCATION",
+        "GOLD_SCHEMA_LOCATION",
+        "SILVER_TABLE_NAME",
+        "SILVER_TABLE_LOCATION",
+        "OUTPUT_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    monkeypatch.setattr(register_mod.dbapi, "connect", lambda **kwargs: _FakeConn())
+    register_mod.main()
+
+    assert executed_sql[0] == (
+        "CREATE SCHEMA IF NOT EXISTS delta.silver "
+        "WITH (location = '/opt/spark/data/silver')"
+    )
+    assert executed_sql[1] == (
+        "CREATE SCHEMA IF NOT EXISTS delta.gold "
+        "WITH (location = '/opt/spark/data/gold')"
+    )
+    assert (
+        "table_location => '/opt/spark/data/silver/stg_binance_klines_1s'"
+        in (executed_sql[3])
+    )
+
+
+def test_register_trino_silver_supports_cloud_locations_and_rejects_quotes(
+    monkeypatch,
+):
+    register_mod = _load_register_trino_module(monkeypatch)
+    executed_sql: list[str] = []
+
+    class _FakeCursor:
+        def execute(self, sql: str) -> None:
+            executed_sql.append(sql)
+
+        def fetchall(self):
+            return [("binance_klines_1s",)]
+
+        def close(self) -> None:
+            pass
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv(
+        "SILVER_SCHEMA_LOCATION", "abfss://lake@acct.dfs.core.windows.net/silver"
+    )
+    monkeypatch.setenv(
+        "GOLD_SCHEMA_LOCATION", "abfss://lake@acct.dfs.core.windows.net/gold"
+    )
+    monkeypatch.setattr(register_mod.dbapi, "connect", lambda **kwargs: _FakeConn())
+    register_mod.main()
+
+    assert executed_sql[0] == (
+        "CREATE SCHEMA IF NOT EXISTS delta.silver "
+        "WITH (location = 'abfss://lake@acct.dfs.core.windows.net/silver')"
+    )
+    assert executed_sql[1] == (
+        "CREATE SCHEMA IF NOT EXISTS delta.gold "
+        "WITH (location = 'abfss://lake@acct.dfs.core.windows.net/gold')"
+    )
+
+    monkeypatch.setenv("GOLD_SCHEMA_LOCATION", "/opt/spark/data/gold'; DROP SCHEMA x")
+    with pytest.raises(SystemExit) as exc_info:
+        register_mod.main()
+    assert exc_info.value.code == 1
