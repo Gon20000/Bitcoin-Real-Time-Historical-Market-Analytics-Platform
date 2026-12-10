@@ -64,7 +64,7 @@ services:
       - CLUSTER_ID=${KAFKA_CLUSTER_ID:-yv_HDxg2TReKZNvB_cDI7A}
       # Listeners (Internal Docker network on 29092, Host machine on 9092)
       - KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:9092
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:29092,PLAINTEXT_HOST://${KAFKA_EXTERNAL_HOST:-localhost}:9092
       - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
       # Topic & Retention Specifications (3 Partitions, 24-Hour Retention)
@@ -124,7 +124,7 @@ services:
       context: ./kafka-streaming
       dockerfile: Dockerfile
     container_name: btc-ws-producer
-    profiles: ["streaming"]
+    profiles: ["streaming", "full-stack"]
     env_file:
       - .env
     environment:
@@ -154,7 +154,7 @@ services:
       - SPARK_RPC_AUTHENTICATION_ENABLED=no
       - SPARK_RPC_ENCRYPTION_ENABLED=no
     ports:
-      - "8081:8080" # Spark Master Web UI
+      - "${SPARK_UI_PORT:-8081}:8080" # Spark Master Web UI
       - "7077:7077" # Spark Master RPC Port
     healthcheck:
       test: ["CMD-SHELL", "grep -qi ':1F90' /proc/net/tcp /proc/net/tcp6"]
@@ -186,7 +186,6 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC: ${KAFKA_TOPIC:-prod.binance.btc_usdt_1s.v1}
-      CHECKPOINT_DIR: ${CHECKPOINT_DIR:-/opt/spark/checkpoints/streaming_silver_merge}
     volumes:
       - ./spark-jobs:/opt/spark/jobs
       - ./data:/opt/spark/data
@@ -194,15 +193,22 @@ services:
     command:
       - /bin/bash
       - -c
-      - >
-        umask 0002 && exec /opt/spark/bin/spark-submit
-        --master spark://spark-master:7077
-        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,io.delta:delta-spark_2.12:3.1.0
-        --conf "spark.driver.host=spark-streaming-job"
-        --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension"
-        --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
-        --conf "spark.sql.session.timeZone=UTC"
-        /opt/spark/jobs/stream_bronze_to_silver.py
+      - |
+        set -eu
+        umask 0002
+        BACKEND="$$(printf '%s' "$${STORAGE_BACKEND:-local}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        PACKAGES="org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,io.delta:delta-spark_2.12:3.1.0"
+        if [ "$${BACKEND}" = "adls" ]; then
+          PACKAGES="$${PACKAGES},org.apache.hadoop:hadoop-azure:3.3.4"
+        fi
+        exec /opt/spark/bin/spark-submit \
+          --master spark://spark-master:7077 \
+          --packages "$${PACKAGES}" \
+          --conf "spark.driver.host=spark-streaming-job" \
+          --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
+          --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
+          --conf "spark.sql.session.timeZone=UTC" \
+          /opt/spark/jobs/stream_bronze_to_silver.py
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -228,11 +234,16 @@ services:
           echo "Usage: docker compose --profile batch run --rm spark-batch-job [--initialize-empty-table | --maintain-table | --input-files <csv...>]" >&2
           exit 2
         fi
+        BACKEND="$$(printf '%s' "$${STORAGE_BACKEND:-local}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        PACKAGES="io.delta:delta-spark_2.12:3.1.0"
+        if [ "$${BACKEND}" = "adls" ]; then
+          PACKAGES="$${PACKAGES},org.apache.hadoop:hadoop-azure:3.3.4"
+        fi
         exec /opt/spark/bin/spark-submit \
           --master spark://spark-master:7077 \
           --driver-memory "${SPARK_DRIVER_MEMORY:-2G}" \
           --executor-memory "${SPARK_EXECUTOR_MEMORY:-3G}" \
-          --packages io.delta:delta-spark_2.12:3.1.0 \
+          --packages "$${PACKAGES}" \
           --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
           --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
           --conf "spark.sql.session.timeZone=UTC" \
@@ -285,7 +296,7 @@ services:
     profiles: ["orchestration", "full-stack"]
     command: webserver
     ports:
-      - "8085:8080"
+      - "${AIRFLOW_PORT:-8085}:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
       interval: 30s
@@ -327,11 +338,15 @@ services:
     container_name: btc-trino-engine
     profiles: ["analytics", "orchestration", "full-stack"]
     user: "${TRINO_UID:-1000}:${DATA_GID:-0}"
+    env_file:
+      - .env
     ports:
-      - "8082:8080" # Mapped to 8082 on host to avoid conflict with Airflow (8085) and Spark (8081)
+      - "${TRINO_HOST_PORT:-8082}:8080" # Mapped to 8082 on host to avoid conflict with Airflow (8085) and Spark (8081)
     volumes:
       - ./data:/opt/spark/data
-      - ./trino/etc/catalog:/etc/trino/catalog
+      - ./trino/etc/catalog:/opt/trino/catalog-templates:ro
+      - ./trino/entrypoint.sh:/opt/trino/entrypoint.sh:ro
+    entrypoint: ["bash", "/opt/trino/entrypoint.sh"]
     healthcheck:
       test: ["CMD", "trino", "--execute", "SELECT 1"]
       interval: 10s

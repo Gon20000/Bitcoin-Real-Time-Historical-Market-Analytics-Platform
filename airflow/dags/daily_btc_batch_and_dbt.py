@@ -32,6 +32,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 _extract = importlib.import_module("binance_historical_extract")
+_adls = importlib.import_module("adls_storage")
 
 try:
     from cosmos import (
@@ -145,7 +146,12 @@ def run_spark_historical_ingest() -> None:
     context = _context_with_run_conf()
     params = context.get("params", {})
     archives = context["ti"].xcom_pull(task_ids="generate_file_list") or []
-    input_files = [str(DATA_DIR / item["csv_filename"]) for item in archives]
+    use_adls = _adls.is_adls_enabled()
+    if use_adls:
+        bronze_base = _adls.resolve_bronze_uri().rstrip("/")
+        input_files = [f"{bronze_base}/{item['csv_filename']}" for item in archives]
+    else:
+        input_files = [str(DATA_DIR / item["csv_filename"]) for item in archives]
     is_initial_load = bool(params.get("initial_load", False))
 
     if _should_include_intraday(params) and not is_initial_load:
@@ -155,13 +161,16 @@ def run_spark_historical_ingest() -> None:
             urlopen_fn=urlopen,
         )
         if intraday_csv is not None:
-            input_files.append(str(intraday_csv))
+            if use_adls:
+                input_files.append(_extract.upload_bronze_csv_to_adls(intraday_csv))
+            else:
+                input_files.append(str(intraday_csv))
 
     if not input_files:
         print("[INFO] No archive files selected; skipping Spark ingestion.")
         return
 
-    command = [*_spark_submit_command(), "--ensure-table"]
+    command = [*_spark_submit_command(input_files=input_files), "--ensure-table"]
 
     if is_initial_load:
         command.append("--initial-load")
@@ -174,7 +183,7 @@ def run_spark_historical_ingest() -> None:
     subprocess.check_call(command)
 
 
-def _spark_submit_command() -> list[str]:
+def _spark_submit_command(input_files: list[str] | None = None) -> list[str]:
     """Build the common Spark submit command for Silver table operations."""
     spark_submit_bin = os.getenv("SPARK_SUBMIT_BIN", "/opt/spark/bin/spark-submit")
     if not (os.path.isfile(spark_submit_bin) or shutil.which(spark_submit_bin)):
@@ -184,6 +193,15 @@ def _spark_submit_command() -> list[str]:
             file=sys.stderr,
         )
         raise FileNotFoundError(f"spark-submit binary not found: {spark_submit_bin}")
+
+    silver_output_path = os.getenv("SILVER_OUTPUT_PATH") or os.getenv("OUTPUT_DIR")
+    if not silver_output_path and _adls.is_adls_enabled():
+        silver_output_path = _adls.resolve_silver_uri()
+
+    packages = _adls.get_spark_packages(
+        "io.delta:delta-spark_2.12:3.1.0",
+        paths=[*(input_files or []), silver_output_path or ""],
+    )
 
     command = [
         spark_submit_bin,
@@ -197,7 +215,7 @@ def _spark_submit_command() -> list[str]:
         "--executor-memory",
         os.getenv("SPARK_EXECUTOR_MEMORY", "3G"),
         "--packages",
-        "io.delta:delta-spark_2.12:3.1.0",
+        packages,
         "--conf",
         "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension",
         "--conf",
@@ -208,7 +226,6 @@ def _spark_submit_command() -> list[str]:
         f"spark.driver.host={os.getenv('SPARK_DRIVER_HOST') or socket.gethostbyname(socket.gethostname())}",
         "/opt/airflow/spark-jobs/batch_historical_ingest.py",
     ]
-    silver_output_path = os.getenv("SILVER_OUTPUT_PATH") or os.getenv("OUTPUT_DIR")
     if silver_output_path:
         command.extend(["--output-path", silver_output_path])
     return command
