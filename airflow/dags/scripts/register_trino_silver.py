@@ -1,9 +1,28 @@
 """Register Silver Delta table in Trino Catalog."""
 
 from __future__ import annotations
-from trino import dbapi
+
 import os
+import re
 import sys
+
+from trino import dbapi
+
+IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_identifier(value: str, env_name: str) -> str:
+    """Validate SQL catalog/schema/table identifier against injection."""
+    if not IDENTIFIER_PATTERN.match(value):
+        raise ValueError(f"Invalid SQL identifier for {env_name}: {value!r}")
+    return value
+
+
+def _validate_table_location(location: str) -> str:
+    """Validate Delta table location URI/path before passing to register_table."""
+    if not location or "'" in location or ";" in location:
+        raise ValueError(f"Invalid SILVER_TABLE_LOCATION: {location!r}")
+    return location
 
 
 def main() -> None:
@@ -11,37 +30,58 @@ def main() -> None:
     cur = None
 
     try:
+        catalog = _validate_identifier(
+            os.getenv("TRINO_CATALOG", "delta"), "TRINO_CATALOG"
+        )
+        silver_schema = _validate_identifier(
+            os.getenv("TRINO_SILVER_SCHEMA", "silver"), "TRINO_SILVER_SCHEMA"
+        )
+        gold_schema = _validate_identifier(
+            os.getenv("TRINO_GOLD_SCHEMA", "gold"), "TRINO_GOLD_SCHEMA"
+        )
+        table_name = _validate_identifier(
+            os.getenv("SILVER_TABLE_NAME", "binance_klines_1s"), "SILVER_TABLE_NAME"
+        )
+        table_location = _validate_table_location(
+            os.getenv(
+                "SILVER_TABLE_LOCATION",
+                os.getenv("OUTPUT_DIR", "/opt/spark/data/silver/stg_binance_klines_1s"),
+            )
+        )
+
         conn = dbapi.connect(
             host=os.getenv("TRINO_HOST", "trino"),
             port=int(os.getenv("TRINO_PORT", "8080")),
-            user="admin",
-            catalog="delta",
+            user=os.getenv("TRINO_USER", "admin"),
+            catalog=catalog,
             schema="default",
         )
 
         cur = conn.cursor()
-        cur.execute("CREATE SCHEMA IF NOT EXISTS delta.silver")
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{silver_schema}")
         cur.fetchall()
 
-        cur.execute("CREATE SCHEMA IF NOT EXISTS delta.gold")
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{gold_schema}")
         cur.fetchall()
 
-        cur.execute("SHOW TABLES FROM delta.silver LIKE 'binance_klines_1s'")
+        cur.execute(f"SHOW TABLES FROM {catalog}.{silver_schema} LIKE '{table_name}'")
 
         if not cur.fetchall():
             cur.execute(
-                "CALL delta.system.register_table("
-                "schema_name => 'silver', "
-                "table_name => 'binance_klines_1s', "
-                "table_location => '/opt/spark/data/silver/stg_binance_klines_1s')"
+                f"CALL {catalog}.system.register_table("
+                f"schema_name => '{silver_schema}', "
+                f"table_name => '{table_name}', "
+                f"table_location => '{table_location}')"
             )
 
             cur.fetchall()
-            print("Registered delta.silver.binance_klines_1s in Trino catalog.")
+            print(
+                f"Registered {catalog}.{silver_schema}.{table_name} in Trino catalog."
+            )
 
         else:
             print(
-                "Table delta.silver.binance_klines_1s is already registered in Trino."
+                f"Table {catalog}.{silver_schema}.{table_name} is already registered in Trino."
             )
 
     except Exception as e:  # noqa: BLE001

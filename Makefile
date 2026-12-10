@@ -1,5 +1,5 @@
 .PHONY: help init build up-full up-stream up-orch up-analytics down logs clean \
-        spark-batch dbt-shell dbt-run dbt-test test lint
+        spark-init spark-batch dbt-shell dbt-run dbt-test dbt-test-full test lint
 
 export AIRFLOW_UID ?= $(shell id -u)
 # Default target
@@ -17,10 +17,12 @@ help:
 	@echo "  make clean         - Stop containers and wipe volumes/checkpoints"
 	@echo ""
 	@echo "Development & Execution:"
-	@echo "  make spark-batch   - Trigger historical CSV batch ingestion job on-demand"
+	@echo "  make spark-init    - Initialize the empty partitioned Silver Delta table once"
+	@echo "  make spark-batch   - Ingest explicit CSVs via INPUT_FILES='/opt/spark/data/bronze/historical/*.csv'"
 	@echo "  make dbt-shell     - Open interactive bash shell inside dbt-workspace"
 	@echo "  make dbt-run       - Execute dbt models against Trino"
-	@echo "  make dbt-test      - Execute dbt data quality tests"
+	@echo "  make dbt-test      - Execute routine dbt data quality tests (excludes tag:full_scan)"
+	@echo "  make dbt-test-full - Execute all dbt tests including tag:full_scan"
 	@echo "  make test          - Run local pytest unit tests"
 	@echo "  make lint          - Run pre-commit formatting checks across all files"
 
@@ -63,8 +65,19 @@ clean:
 	rm -rf data/checkpoints/*
 
 # 3. Spark & dbt Operations
+spark-init:
+	docker compose --profile batch run --rm spark-batch-job --initialize-empty-table
+
 spark-batch:
-	docker compose --profile batch run --rm spark-batch-job
+	@if [ -z "$(INPUT_FILES)" ] && [ -z "$$SPARK_BATCH_INPUT_FILES" ]; then \
+		echo "Usage: make spark-batch INPUT_FILES='/opt/spark/data/bronze/historical/BTCUSDT-1s-2026-11-01.csv'" >&2; \
+		exit 2; \
+	fi
+	@if [ -n "$(INPUT_FILES)" ]; then \
+		docker compose --profile batch run --rm spark-batch-job --input-files $(INPUT_FILES); \
+	else \
+		docker compose --profile batch run --rm spark-batch-job; \
+	fi
 
 dbt-shell:
 	docker exec -it btc-dbt-workspace bash
@@ -73,7 +86,10 @@ dbt-run:
 	docker exec -it btc-dbt-workspace dbt run
 
 dbt-test:
-	docker exec -it btc-dbt-workspace dbt test
+	docker exec -it btc-dbt-workspace dbt test --exclude tag:full_scan
+
+dbt-test-full:
+	docker exec -it btc-dbt-workspace dbt test --vars '{"full_test": true}'
 
 # 4. Testing & Governance
 test:

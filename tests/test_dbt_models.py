@@ -30,6 +30,11 @@ def test_dbt_project_configuration():
     profile = profiles_config["btc_market_analytics"]
     assert profile["target"] == "dev"
     assert profile["outputs"]["dev"]["type"] == "trino"
+    assert profile["outputs"]["prod"]["type"] == "trino"
+    assert (
+        "fct_btc_klines_1s"
+        not in project_config["models"]["btc_market_analytics"]["marts"]
+    )
 
 
 def test_dbt_model_naming_and_guardrails():
@@ -67,6 +72,9 @@ def test_dbt_model_naming_and_guardrails():
     assert (
         "date_parse(cast(max(fact_key) as varchar), '%y%m%d%h%i%s')" in content
     ), "Fact model fct_btc_klines_1s must derive watermark from fact_key"
+    assert (
+        "partition by window_day" in content
+    ), "Fact model fct_btc_klines_1s must parallelize window functions by window_day"
 
 
 def test_dbt_semantic_layer_configuration():

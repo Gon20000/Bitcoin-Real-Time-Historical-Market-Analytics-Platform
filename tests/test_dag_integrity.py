@@ -32,7 +32,7 @@ def test_airflow_dag_naming_convention():
 
 
 def test_airflow_dag_silver_registration_and_fail_fast():
-    """Verify DAG handles silver table registration and fails fast if spark is unavailable."""
+    """Verify DAG handles silver table registration, single-JVM optimization, and fails fast if spark is unavailable."""
     dag_path = DAGS_DIR / "daily_btc_batch_and_dbt.py"
     content = dag_path.read_text(encoding="utf-8")
 
@@ -40,11 +40,32 @@ def test_airflow_dag_silver_registration_and_fail_fast():
         'task_id="register_trino_silver_table"' in content
     ), "DAG must include register_trino_silver_table task"
     assert (
-        "exit 1" in content
-    ), "DAG trigger_spark_historical_ingest must exit 1 when Spark is unavailable"
+        "SPARK_SUBMIT_BIN" in content and "FileNotFoundError" in content
+    ), "DAG _spark_submit_command must fail fast when spark-submit is unavailable"
     assert (
         "register_silver_delta_table" in content
     ), "DAG must define register_silver_delta_table function"
+    assert (
+        "--optimize-after-write" in content
+    ), "DAG must trigger partition-scoped OPTIMIZE in the same Spark session"
+    assert (
+        "--run-vacuum" in content
+    ), "DAG must support weekly/explicit Delta VACUUM in the same Spark session"
+    assert (
+        "tag:full_scan" in content
+    ), "DAG dbt test configuration must exclude tag:full_scan for routine runs"
+
+
+def test_silver_initialization_precedes_batch_ingestion():
+    """Verify the batch DAG ensures Silver schema and chains downloads before Spark ingestion."""
+    dag_path = DAGS_DIR / "daily_btc_batch_and_dbt.py"
+    content = " ".join(dag_path.read_text(encoding="utf-8").split())
+
+    assert '"--ensure-table"' in content
+    assert (
+        "[generate_file_list_task, download_archive_tasks] "
+        ">> trigger_spark_historical_ingest" in content
+    )
 
 
 def test_airflow_dag_scripts_exist():
