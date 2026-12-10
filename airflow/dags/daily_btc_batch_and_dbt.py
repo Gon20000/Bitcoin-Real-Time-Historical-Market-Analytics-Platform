@@ -71,10 +71,24 @@ def log_pipeline_start() -> None:
     )
 
 
+def _context_with_run_conf() -> dict:
+    """Include DAG-run trigger configuration in the task parameters."""
+    context = get_current_context()
+    dag_run = context.get("dag_run")
+    conf = getattr(dag_run, "conf", None) or {}
+    return {
+        **context,
+        "params": {
+            **context.get("params", {}),
+            **conf,
+        },
+    }
+
+
 def generate_file_list() -> list[dict[str, str]]:
     """Build the ordered list of monthly and daily archives for the requested range."""
     return _extract.generate_file_list(
-        get_current_context(),
+        _context_with_run_conf(),
         data_dir=DATA_DIR,
         now_fn=pendulum.now,
         urlopen_fn=urlopen,
@@ -96,7 +110,7 @@ def download_archive(url: str, filename: str, csv_filename: str) -> None:
 
 def run_spark_historical_ingest() -> None:
     """Submit only the CSV files planned for this Airflow run."""
-    context = get_current_context()
+    context = _context_with_run_conf()
     archives = context["ti"].xcom_pull(task_ids="generate_file_list") or []
     input_files = [str(DATA_DIR / item["csv_filename"]) for item in archives]
 
