@@ -225,6 +225,33 @@ def _set_context(monkeypatch, module, start_date: str, end_date: str | None):
     )
 
 
+def test_initial_load_conf_preserves_historical_start_date(monkeypatch, dag_module):
+    received_params = {}
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(
+                run_type="triggered",
+                conf={"initial_load": True},
+            ),
+            "params": {
+                "start_date": "2017-08-17",
+                "end_date": None,
+                "initial_load": False,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        dag_module._extract,
+        "generate_file_list",
+        lambda ctx, **kwargs: received_params.update(ctx["params"]) or [],
+    )
+
+    assert dag_module.generate_file_list() == []
+    assert received_params["start_date"] == "2017-08-17"
+
+
 def test_dag_configuration_and_tasks(dag_module):
     dag = dag_module.dag
 

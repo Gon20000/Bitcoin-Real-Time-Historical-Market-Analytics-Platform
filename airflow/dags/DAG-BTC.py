@@ -65,11 +65,13 @@ def generate_file_list() -> list[dict[str, str]]:
     ctx = get_current_context()
     dag_run = ctx.get("dag_run")
     params = dict(ctx.get("params") or {})
+    run_conf = dict(getattr(dag_run, "conf", None) or {})
+    initial_load = bool(run_conf.get("initial_load", params.get("initial_load", False)))
 
-    # في التشغيل المجدول، نتجنب البدء بـ 2017-08-17 لتفادي backfill ضخم غير مقصود
     if (
         dag_run
         and dag_run.run_type != "manual"
+        and not initial_load
         and params.get("start_date") == "2017-08-17"
     ):
         params["start_date"] = pendulum.now("UTC").subtract(days=2).to_date_string()
