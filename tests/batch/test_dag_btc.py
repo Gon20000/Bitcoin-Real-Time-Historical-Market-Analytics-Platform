@@ -239,12 +239,14 @@ def test_dag_configuration_and_tasks(dag_module):
     assert set(dag.task_ids) == {
         "generate_file_list",
         "download_archive",
+        "prepare_batch_run_conf",
         "trigger_daily_btc_batch_and_dbt",
     }
 
     generator = dag.get_task("generate_file_list")
     downloader = dag.get_task("download_archive")
-    trigger = dag.get_task("trigger_batch_processing")
+    prepare_conf = dag.get_task("prepare_batch_run_conf")
+    trigger = dag.get_task("trigger_daily_btc_batch_and_dbt")
 
     assert generator.python_callable is dag_module.generate_file_list
     # In Airflow 2.10.2, a dynamically mapped PythonOperator is a
@@ -257,12 +259,34 @@ def test_dag_configuration_and_tasks(dag_module):
     assert downloader.__class__.__name__ == "MappedOperator"
     assert downloader.task_id == "download_archive"
     assert trigger.trigger_dag_id == "daily_btc_batch_and_dbt"
-    assert trigger.conf == {
-        "start_date": "{{ params.start_date }}",
-        "end_date": "{{ params.end_date }}",
-    }
+    assert prepare_conf.python_callable is dag_module.prepare_batch_run_conf
+    assert trigger.conf.task_id == prepare_conf.task_id
     assert trigger.trigger_rule == "none_failed_min_one_success"
-    assert trigger.upstream_task_ids == {"generate_file_list", "download_archive"}
+    assert trigger.upstream_task_ids == {
+        "download_archive",
+        "prepare_batch_run_conf",
+    }
+
+
+def test_prepare_batch_run_conf_includes_initial_load(monkeypatch, dag_module):
+    monkeypatch.setattr(
+        dag_module,
+        "get_current_context",
+        lambda: {
+            "dag_run": types.SimpleNamespace(run_type="manual"),
+            "params": {
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-02",
+                "initial_load": True,
+            },
+        },
+    )
+
+    assert dag_module.prepare_batch_run_conf() == {
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-02",
+        "initial_load": True,
+    }
 
 
 def test_file_list_uses_monthly_archives_for_previous_months(monkeypatch, dag_module):
