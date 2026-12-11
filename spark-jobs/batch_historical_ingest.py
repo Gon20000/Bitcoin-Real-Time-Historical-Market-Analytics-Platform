@@ -484,18 +484,41 @@ def write_to_silver_delta(df: DataFrame, output_path: str) -> list[tuple[int, in
     # This path is intended for bounded daily/backfill batches, not the full history.
     cached_df = df.persist(StorageLevel.MEMORY_AND_DISK)
     try:
-        partitions = sorted(
-            (int(row["year"]), int(row["month"]))
-            for row in cached_df.select("year", "month").distinct().collect()
-            if row["year"] is not None and row["month"] is not None
+        partition_bounds = sorted(
+            (
+                int(row["year"]),
+                int(row["month"]),
+                str(row["min_open_time"]),
+                str(row["max_open_time"]),
+            )
+            for row in (
+                cached_df.filter(
+                    F.col("year").isNotNull()
+                    & F.col("month").isNotNull()
+                    & F.col("open_time").isNotNull()
+                )
+                .groupBy("year", "month")
+                .agg(
+                    F.date_format(
+                        F.min("open_time"), "yyyy-MM-dd HH:mm:ss.SSSSSS"
+                    ).alias("min_open_time"),
+                    F.date_format(
+                        F.max("open_time"), "yyyy-MM-dd HH:mm:ss.SSSSSS"
+                    ).alias("max_open_time"),
+                )
+                .collect()
+            )
         )
-        if not partitions:
+        if not partition_bounds:
             print("[INFO] No valid Silver rows; nothing to merge.")
             return []
 
+        partitions = [(year, month) for year, month, _, _ in partition_bounds]
         partition_predicates = " OR ".join(
-            f"(target.year = {year} AND target.month = {month})"
-            for year, month in partitions
+            f"(target.year = {year} AND target.month = {month} "
+            f"AND target.open_time >= TIMESTAMP '{min_ts}' "
+            f"AND target.open_time <= TIMESTAMP '{max_ts}')"
+            for year, month, min_ts, max_ts in partition_bounds
         )
         merge_condition = (
             f"({partition_predicates}) "
