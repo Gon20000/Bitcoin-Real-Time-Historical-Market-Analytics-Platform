@@ -13,23 +13,31 @@ Notes:
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from airflow.operators.empty import EmptyOperator
 from airflow.operators.python import PythonOperator
 
 from airflow import DAG
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+_adls = importlib.import_module("adls_storage")
+
 DBT_PROJECT_DIR = os.getenv("DBT_PROJECT_DIR", "/opt/airflow/dbt-transformations")
 DBT_PROFILES_DIR = os.getenv("DBT_PROFILES_DIR", "/opt/airflow/dbt-transformations")
 DBT_VENV_BIN = os.getenv("DBT_VENV_BIN", "/opt/airflow/dbt_venv/bin/dbt")
 DBT_VENV_PYTHON = os.path.join(os.path.dirname(DBT_VENV_BIN), "python")
+DBT_TARGET = os.getenv("DBT_TARGET", "dev")
 
-SILVER_DELTA_DIR = os.getenv(
-    "SILVER_DELTA_DIR", "/opt/spark/data/silver/stg_binance_klines_1s"
-)
+SILVER_DELTA_DIR = _adls.resolve_silver_uri()
 
 default_args = {
     "owner": "airflow",
@@ -43,13 +51,24 @@ default_args = {
 
 def verify_silver_delta_ready() -> None:
     """Fail fast if the continuous Spark streaming job has not initialized Silver yet."""
-    delta_log = os.path.join(SILVER_DELTA_DIR, "_delta_log")
+    silver_dir = os.getenv("SILVER_DELTA_DIR", "").strip() or _adls.resolve_silver_uri()
+    if _adls.is_abfs_uri(silver_dir) or _adls.is_adls_enabled():
+        client = _adls.ADLSClient()
+        if not client.delta_log_exists(silver_dir):
+            raise FileNotFoundError(
+                f"Silver Delta log not found at {silver_dir}/_delta_log. "
+                "Ensure `kafka-producer` and `spark-streaming-job` are running."
+            )
+        print(f"Silver Delta table ready at {silver_dir}.")
+        return
+
+    delta_log = os.path.join(silver_dir, "_delta_log")
     if not os.path.isdir(delta_log):
         raise FileNotFoundError(
             f"Silver Delta log not found at {delta_log}. "
             "Ensure `kafka-producer` and `spark-streaming-job` are running."
         )
-    print(f"Silver Delta table ready at {SILVER_DELTA_DIR}.")
+    print(f"Silver Delta table ready at {silver_dir}.")
 
 
 def register_silver_delta_table() -> None:
@@ -91,7 +110,7 @@ with DAG(
         task_id="transform_gold_incremental",
         bash_command=(
             f"cd {DBT_PROJECT_DIR} && "
-            f"{DBT_VENV_BIN} run --profiles-dir {DBT_PROFILES_DIR} "
+            f"{DBT_VENV_BIN} run --target {DBT_TARGET} --profiles-dir {DBT_PROFILES_DIR} "
             "--select +fct_btc_klines_1s"
         ),
     )
@@ -102,7 +121,7 @@ with DAG(
             f"{DBT_VENV_PYTHON} - <<'EOF'\n"
             "import os\n"
             "from trino import dbapi\n"
-            'conn = dbapi.connect(host=os.getenv("TRINO_HOST", "trino"), port=int(os.getenv("TRINO_PORT", "8080")), user="admin", catalog="delta", schema="gold")\n'
+            'conn = dbapi.connect(host=os.getenv("TRINO_HOST", "trino"), port=int(os.getenv("TRINO_PORT", "8080")), user=os.getenv("TRINO_USER", "admin"), catalog=os.getenv("TRINO_CATALOG", "delta"), schema=os.getenv("TRINO_GOLD_SCHEMA", "gold"))\n'
             "cur = conn.cursor()\n"
             "try:\n"
             '    cur.execute("SELECT MAX(fact_key) FROM fct_btc_klines_1s")\n'

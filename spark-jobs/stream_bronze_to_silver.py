@@ -1,11 +1,20 @@
+import importlib
 import logging
 import os
+import sys
 import time
+from pathlib import Path
 
 from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+
+_SPARK_JOBS_DIR = str(Path(__file__).resolve().parent)
+if _SPARK_JOBS_DIR not in sys.path:
+    sys.path.insert(0, _SPARK_JOBS_DIR)
+
+storage_config = importlib.import_module("storage_config")
 
 logger = logging.getLogger(__name__)
 
@@ -36,21 +45,21 @@ KLINE_SCHEMA = T.StructType(
 
 MESSAGE_SCHEMA = T.StructType([T.StructField("k", KLINE_SCHEMA)])
 
-DEFAULT_OUTPUT_DIR = os.getenv(
-    "OUTPUT_DIR", "/opt/spark/data/silver/stg_binance_klines_1s"
-)
+DEFAULT_OUTPUT_DIR = storage_config.resolve_silver_output_path()
 
 # The previous Delta append sink used a different checkpoint.
-CHECKPOINT_DIR = os.getenv(
-    "CHECKPOINT_DIR", "/opt/spark/checkpoints/streaming_silver_merge"
-)
+CHECKPOINT_DIR = storage_config.resolve_checkpoint_dir()
 
 MERGE_MAX_RETRIES = 5
 COMPACT_EVERY_N_BATCHES = int(os.getenv("COMPACT_EVERY_N_BATCHES", "20"))
 
 
-def get_spark_session() -> SparkSession:
-    return (
+def get_spark_session(
+    output_dir: str | None = None, checkpoint_dir: str | None = None
+) -> SparkSession:
+    resolved_output = output_dir or storage_config.resolve_silver_output_path()
+    resolved_checkpoint = checkpoint_dir or storage_config.resolve_checkpoint_dir()
+    builder = (
         SparkSession.builder.appName("Binance_Streaming_Silver_Ingest")
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config(
@@ -65,8 +74,11 @@ def get_spark_session() -> SparkSession:
         )
         # .config("spark.databricks.delta.optimizeWrite.enabled", "true")
         # .config("spark.databricks.delta.autoCompact.enabled", "true")
-        .getOrCreate()
     )
+    builder = storage_config.apply_storage_configs(
+        builder, paths=[resolved_output, resolved_checkpoint]
+    )
+    return builder.getOrCreate()
 
 
 def _to_epoch_seconds(col_name: str) -> Column:
@@ -259,7 +271,11 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
-    spark = get_spark_session()
+    global DEFAULT_OUTPUT_DIR, CHECKPOINT_DIR
+    DEFAULT_OUTPUT_DIR = storage_config.resolve_silver_output_path()
+    CHECKPOINT_DIR = storage_config.resolve_checkpoint_dir()
+
+    spark = get_spark_session(DEFAULT_OUTPUT_DIR, CHECKPOINT_DIR)
     try:
         spark.sparkContext.setLogLevel("WARN")
 

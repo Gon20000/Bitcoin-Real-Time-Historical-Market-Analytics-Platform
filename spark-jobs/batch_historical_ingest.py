@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TypeVar
 
 from delta.tables import DeltaTable  # pyright: ignore[reportMissingImports]
@@ -16,12 +18,15 @@ from pyspark.sql import DataFrame, SparkSession  # pyright: ignore[reportMissing
 from pyspark.sql import functions as F  # pyright: ignore[reportMissingImports]
 from pyspark.sql import types as T  # pyright: ignore[reportMissingImports]
 
+_SPARK_JOBS_DIR = str(Path(__file__).resolve().parent)
+if _SPARK_JOBS_DIR not in sys.path:
+    sys.path.insert(0, _SPARK_JOBS_DIR)
+
+storage_config = importlib.import_module("storage_config")
+
 _T = TypeVar("_T")
 
-DEFAULT_OUTPUT_DIR = os.getenv(
-    "OUTPUT_DIR",
-    "/opt/spark/data/silver/stg_binance_klines_1s",
-)
+DEFAULT_OUTPUT_DIR = storage_config.resolve_silver_output_path()
 SPARK_SHUFFLE_PARTITIONS_ENV = os.getenv("SPARK_SHUFFLE_PARTITIONS")
 DELTA_TARGET_FILE_SIZE_BYTES = max(
     1024 * 1024,
@@ -103,9 +108,11 @@ def resolve_shuffle_partitions(
     return max(4, min(32, parallelism * 2))
 
 
-def get_spark_session(*, initial_load: bool = False) -> SparkSession:
+def get_spark_session(
+    *, initial_load: bool = False, storage_paths: list[str] | None = None
+) -> SparkSession:
     """Create a UTC Delta-enabled Spark session tuned for cloud or local workloads."""
-    spark = (
+    builder = (
         SparkSession.builder.appName("Binance_Historical_Batch_Ingest")
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config(
@@ -122,8 +129,9 @@ def get_spark_session(*, initial_load: bool = False) -> SparkSession:
             "spark.databricks.delta.targetFileSize",
             str(DELTA_TARGET_FILE_SIZE_BYTES),
         )
-        .getOrCreate()
     )
+    builder = storage_config.apply_storage_configs(builder, paths=storage_paths)
+    spark = builder.getOrCreate()
     shuffle_partitions = resolve_shuffle_partitions(
         spark.sparkContext.defaultParallelism,
         initial_load=initial_load,
@@ -136,7 +144,9 @@ def get_spark_session(*, initial_load: bool = False) -> SparkSession:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse explicit input paths, initialization, and Delta maintenance options."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output-path", default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--output-path", default=storage_config.resolve_silver_output_path()
+    )
     parser.add_argument(
         "--input-files",
         nargs="+",
@@ -574,7 +584,10 @@ def main() -> None:
 
     spark = None
     try:
-        spark = get_spark_session(initial_load=bool(args.initial_load))
+        spark = get_spark_session(
+            initial_load=bool(args.initial_load),
+            storage_paths=[args.output_path, *(args.input_files or [])],
+        )
         spark.sparkContext.setLogLevel("WARN")
 
         if args.initialize_empty_table:

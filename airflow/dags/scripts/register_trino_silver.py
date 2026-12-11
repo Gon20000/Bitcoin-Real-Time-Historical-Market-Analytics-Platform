@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import sys
+from pathlib import Path
 
 from trino import dbapi
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+adls_storage = importlib.import_module("adls_storage")
 
 IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -18,10 +26,12 @@ def _validate_identifier(value: str, env_name: str) -> str:
     return value
 
 
-def _validate_table_location(location: str) -> str:
-    """Validate Delta table location URI/path before passing to register_table."""
+def _validate_table_location(
+    location: str, env_name: str = "SILVER_TABLE_LOCATION"
+) -> str:
+    """Validate Delta schema/table location URI/path before passing to Trino DDL."""
     if not location or "'" in location or ";" in location:
-        raise ValueError(f"Invalid SILVER_TABLE_LOCATION: {location!r}")
+        raise ValueError(f"Invalid {env_name}: {location!r}")
     return location
 
 
@@ -42,11 +52,19 @@ def main() -> None:
         table_name = _validate_identifier(
             os.getenv("SILVER_TABLE_NAME", "binance_klines_1s"), "SILVER_TABLE_NAME"
         )
+        silver_schema_location = _validate_table_location(
+            adls_storage.resolve_silver_schema_location(),
+            "SILVER_SCHEMA_LOCATION",
+        )
+        gold_schema_location = _validate_table_location(
+            adls_storage.resolve_gold_schema_location(),
+            "GOLD_SCHEMA_LOCATION",
+        )
         table_location = _validate_table_location(
-            os.getenv(
-                "SILVER_TABLE_LOCATION",
-                os.getenv("OUTPUT_DIR", "/opt/spark/data/silver/stg_binance_klines_1s"),
-            )
+            os.getenv("SILVER_TABLE_LOCATION")
+            or os.getenv("OUTPUT_DIR")
+            or adls_storage.resolve_silver_uri(),
+            "SILVER_TABLE_LOCATION",
         )
 
         conn = dbapi.connect(
@@ -58,10 +76,24 @@ def main() -> None:
         )
 
         cur = conn.cursor()
-        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{silver_schema}")
+        if silver_schema_location:
+            _validate_table_location(silver_schema_location)
+            cur.execute(
+                f"CREATE SCHEMA IF NOT EXISTS {catalog}.{silver_schema} "
+                f"WITH (location = '{silver_schema_location}')"
+            )
+        else:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{silver_schema}")
         cur.fetchall()
 
-        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{gold_schema}")
+        if gold_schema_location:
+            _validate_table_location(gold_schema_location)
+            cur.execute(
+                f"CREATE SCHEMA IF NOT EXISTS {catalog}.{gold_schema} "
+                f"WITH (location = '{gold_schema_location}')"
+            )
+        else:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{gold_schema}")
         cur.fetchall()
 
         cur.execute(f"SHOW TABLES FROM {catalog}.{silver_schema} LIKE '{table_name}'")
