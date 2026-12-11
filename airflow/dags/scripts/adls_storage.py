@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 
 HADOOP_AZURE_PACKAGE = "org.apache.hadoop:hadoop-azure:3.3.4"
 DEFAULT_LOCAL_BRONZE_DIR = "/opt/spark/data/bronze/historical"
+DEFAULT_LOCAL_SILVER_SCHEMA_DIR = "/opt/spark/data/silver"
+DEFAULT_LOCAL_GOLD_SCHEMA_DIR = "/opt/spark/data/gold"
 DEFAULT_LOCAL_SILVER_DIR = "/opt/spark/data/silver/stg_binance_klines_1s"
 DEFAULT_DFS_SUFFIX = "dfs.core.windows.net"
 DEFAULT_BRONZE_PREFIX = "bronze/historical"
@@ -98,24 +100,24 @@ def resolve_silver_uri() -> str:
     return DEFAULT_LOCAL_SILVER_DIR
 
 
-def resolve_silver_schema_location() -> str | None:
-    """Return explicit or ADLS default Trino schema location for Silver, or None."""
+def resolve_silver_schema_location() -> str:
+    """Return explicit, ADLS, or local default Trino schema location for Silver."""
     explicit = os.getenv("SILVER_SCHEMA_LOCATION", "").strip()
     if explicit:
         return explicit
     if is_adls_enabled():
         return build_adls_uri("silver")
-    return None
+    return DEFAULT_LOCAL_SILVER_SCHEMA_DIR
 
 
-def resolve_gold_schema_location() -> str | None:
-    """Return explicit or ADLS default Trino schema location for Gold, or None."""
+def resolve_gold_schema_location() -> str:
+    """Return explicit, ADLS, or local default Trino schema location for Gold."""
     explicit = os.getenv("GOLD_SCHEMA_LOCATION", "").strip()
     if explicit:
         return explicit
     if is_adls_enabled():
         return build_adls_uri("gold")
-    return None
+    return DEFAULT_LOCAL_GOLD_SCHEMA_DIR
 
 
 def get_spark_packages(base_packages: str, *, paths: list[str] | None = None) -> str:

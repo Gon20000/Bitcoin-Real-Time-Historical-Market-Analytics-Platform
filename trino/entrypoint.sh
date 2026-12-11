@@ -35,6 +35,7 @@ if [ "${BACKEND}" = "adls" ]; then
 connector.name=delta_lake
 hive.metastore=file
 hive.metastore.catalog.dir=${METASTORE_DIR}
+hive.metastore.disable-location-checks=true
 delta.enable-non-concurrent-writes=true
 delta.register-table-procedure.enabled=true
 fs.native-azure.enabled=true
@@ -51,6 +52,7 @@ EOF
 connector.name=delta_lake
 hive.metastore=file
 hive.metastore.catalog.dir=${METASTORE_DIR}
+hive.metastore.disable-location-checks=true
 delta.enable-non-concurrent-writes=true
 delta.register-table-procedure.enabled=true
 fs.native-azure.enabled=true

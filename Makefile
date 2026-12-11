@@ -29,7 +29,9 @@ help:
 
 # 1. Project Initialization
 ensure-dirs:
-	mkdir -p data/bronze/historical data/silver data/gold data/checkpoints data/metastore
+	# silver/, gold/, and metastore/ are created by spark-worker/Trino with shared DATA_GID setgid permissions
+	# so host 0755 ownership does not block Trino (uid=1000) writes when running analytics alone.
+	mkdir -p data/bronze/historical data/checkpoints
 	mkdir -p airflow/dags airflow/logs airflow/plugins airflow/config trino/etc/catalog
 
 init: ensure-dirs

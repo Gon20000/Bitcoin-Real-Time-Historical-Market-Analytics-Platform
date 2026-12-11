@@ -53,20 +53,19 @@ def main() -> None:
             os.getenv("SILVER_TABLE_NAME", "binance_klines_1s"), "SILVER_TABLE_NAME"
         )
         silver_schema_location = _validate_table_location(
-            os.getenv("SILVER_SCHEMA_LOCATION", "/opt/spark/data/silver"),
+            adls_storage.resolve_silver_schema_location(),
             "SILVER_SCHEMA_LOCATION",
         )
         gold_schema_location = _validate_table_location(
-            os.getenv("GOLD_SCHEMA_LOCATION", "/opt/spark/data/gold"),
+            adls_storage.resolve_gold_schema_location(),
             "GOLD_SCHEMA_LOCATION",
         )
         table_location = _validate_table_location(
             os.getenv("SILVER_TABLE_LOCATION")
             or os.getenv("OUTPUT_DIR")
-            or adls_storage.resolve_silver_uri()
+            or adls_storage.resolve_silver_uri(),
+            "SILVER_TABLE_LOCATION",
         )
-        silver_schema_location = adls_storage.resolve_silver_schema_location()
-        gold_schema_location = adls_storage.resolve_gold_schema_location()
 
         conn = dbapi.connect(
             host=os.getenv("TRINO_HOST", "trino"),
