@@ -35,7 +35,10 @@ x-airflow-common: &airflow-common
     - btc-analytics-net
 
 x-spark-common: &spark-common
-  image: apache/spark:3.5.0
+  build:
+    context: ./spark-jobs
+    dockerfile: Dockerfile
+  image: btc-analytics/spark:3.5.0-python3.11
   env_file:
     - .env
   volumes:

@@ -22,7 +22,8 @@ if [ "${BACKEND}" = "adls" ]; then
     : "${AZURE_STORAGE_CONTAINER:?AZURE_STORAGE_CONTAINER must be set when STORAGE_BACKEND=adls}"
 
     DFS_SUFFIX="${AZURE_DFS_ENDPOINT_SUFFIX:-dfs.core.windows.net}"
-    METASTORE_DIR="${TRINO_METASTORE_DIR:-abfss://${AZURE_STORAGE_CONTAINER}@${AZURE_STORAGE_ACCOUNT}.${DFS_SUFFIX}/metastore}"
+    # Trino 440's AzureLocation.baseLocation() uses abfs:// (still connects over HTTPS)
+    METASTORE_DIR="${TRINO_METASTORE_DIR:-abfs://${AZURE_STORAGE_CONTAINER}@${AZURE_STORAGE_ACCOUNT}.${DFS_SUFFIX}/metastore}"
     AUTH_TYPE="$(printf '%s' "${AZURE_STORAGE_AUTH_TYPE:-shared_key}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     [ -n "${AUTH_TYPE}" ] || AUTH_TYPE="shared_key"
 
