@@ -48,33 +48,9 @@ Bitcoinoo turns both feeds into **one closed candle per UTC opening second**. Th
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph Speed["Speed layer"]
-        WS["Binance WebSocket"] --> Producer["Python producer"]
-        Producer --> Kafka[("Kafka · streaming Bronze")]
-        Kafka --> Stream["Spark Structured Streaming"]
-    end
-    subgraph Batch["Batch layer"]
-        Vision["Binance Vision"] --> Airflow["Airflow archive download"]
-        Airflow --> Bronze[("Bronze · historical CSV")]
-        Bronze --> Spark["PySpark batch"]
-    end
-    subgraph Lake["Medallion storage"]
-        Silver[("Silver · unified Delta candles")]
-        Gold[("Gold · Delta star schema")]
-    end
-    subgraph Analytics["Analytics"]
-        DBT["dbt on Trino"]
-        SQL["Trino SQL"]
-        BI["Power BI · Delta Import"]
-    end
-    Stream --> Silver
-    Spark --> Silver
-    Silver --> DBT --> Gold
-    Gold --> SQL
-    Gold --> BI
-```
+![Bitcoinoo End-to-End Big Data Lakehouse Architecture](docs/architecture_diagrams/02_architecture_diagram.svg)
+
+Bitcoinoo follows a unified Lambda-to-Lakehouse design: the **Speed layer** streams closed 1-second Binance WebSocket candles through Kafka and Spark Structured Streaming, while the **Batch layer** pulls and SHA-256-verifies Binance Vision historical archives with Airflow and PySpark. Both paths merge into the same Silver Delta Lake table across **local (`./data`)** or **[Azure ADLS Gen2 (`abfss://`)](docs/azure_deployment_guide.md)** storage, feeding Trino, dbt, and Power BI. For clickable node inspection, flow filtering, and local/ADLS switching, open the [Interactive Architecture Explorer](docs/architecture_diagrams/interactive_architecture.html).
 
 <details>
 <summary><strong>ELT task flow and Airflow orchestration</strong></summary>
