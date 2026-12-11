@@ -59,15 +59,16 @@ def _install_airflow_stubs_if_missing() -> None:
             self.kwargs = kwargs
 
     class _StubOutput:
-        def __init__(self, task_id: str):
-            self.task_id = task_id
+        def __init__(self, operator, key: str = "return_value"):
+            self.operator = operator
+            self.key = key
 
     class _StubPythonOperator:
         def __init__(self, task_id: str, python_callable, **kwargs):
             self.task_id = task_id
             self.python_callable = python_callable
             self.kwargs = kwargs
-            self.output = _StubOutput(task_id)
+            self.output = _StubOutput(self)
             if _StubDAG.active_dag is not None:
                 _StubDAG.active_dag._tasks[task_id] = self
 
@@ -290,7 +291,9 @@ def test_dag_configuration_and_tasks(dag_module):
     assert downloader.task_id == "download_archive"
     assert trigger.trigger_dag_id == "daily_btc_batch_and_dbt"
     assert prepare_conf.python_callable is dag_module.prepare_batch_run_conf
-    assert trigger.conf.task_id == prepare_conf.task_id
+    # Real Airflow returns a PlainXComArg referencing the upstream task via `.operator`.
+    assert trigger.conf.operator.task_id == prepare_conf.task_id
+    assert trigger.conf.key == "return_value"
     assert trigger.trigger_rule == "none_failed_min_one_success"
     assert trigger.upstream_task_ids == {
         "download_archive",
