@@ -34,6 +34,10 @@ ensure-dirs:
 
 init: ensure-dirs
 	@if [ ! -f .env ]; then cp .env.example .env && echo "Created .env from .env.example"; fi
+	# silver/ and gold/ are created by spark-worker/Trino with shared DATA_GID setgid permissions
+	# so host 0755 ownership does not block Trino (uid=1000) writes when running analytics alone.
+	mkdir -p data/bronze data/checkpoints
+	mkdir -p airflow/dags airflow/logs airflow/plugins airflow/config trino/etc/catalog
 	@echo "Local Medallion data lake directories initialized."
 	pip install "apache-airflow==2.10.2" "pendulum==3.0.0" "pre-commit>=3.7.0" "pytest>=8.0.0" --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.10.2/constraints-3.11.txt"
 	pip install -r requirements-dev.txt

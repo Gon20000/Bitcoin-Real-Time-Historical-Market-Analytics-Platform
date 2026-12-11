@@ -26,10 +26,12 @@ def _validate_identifier(value: str, env_name: str) -> str:
     return value
 
 
-def _validate_table_location(location: str) -> str:
-    """Validate Delta table location URI/path before passing to register_table."""
+def _validate_table_location(
+    location: str, env_name: str = "SILVER_TABLE_LOCATION"
+) -> str:
+    """Validate Delta schema/table location URI/path before passing to Trino DDL."""
     if not location or "'" in location or ";" in location:
-        raise ValueError(f"Invalid SILVER_TABLE_LOCATION: {location!r}")
+        raise ValueError(f"Invalid {env_name}: {location!r}")
     return location
 
 
@@ -49,6 +51,14 @@ def main() -> None:
         )
         table_name = _validate_identifier(
             os.getenv("SILVER_TABLE_NAME", "binance_klines_1s"), "SILVER_TABLE_NAME"
+        )
+        silver_schema_location = _validate_table_location(
+            os.getenv("SILVER_SCHEMA_LOCATION", "/opt/spark/data/silver"),
+            "SILVER_SCHEMA_LOCATION",
+        )
+        gold_schema_location = _validate_table_location(
+            os.getenv("GOLD_SCHEMA_LOCATION", "/opt/spark/data/gold"),
+            "GOLD_SCHEMA_LOCATION",
         )
         table_location = _validate_table_location(
             os.getenv("SILVER_TABLE_LOCATION")

@@ -445,6 +445,9 @@ def test_daily_dag_adls_spark_submit_and_no_secret_leak(monkeypatch):
             "airflow.operators.python": py_mod,
         }
 
+    # Force Cosmos ImportError fallback so unit test stays isolated from Docker paths/DB.
+    stubs["cosmos"] = types.ModuleType("cosmos")
+
     daily_dag = _load_module_with_stubs(
         "daily_dag_adls_under_test",
         REPO_ROOT / "airflow" / "dags" / "daily_btc_batch_and_dbt.py",
