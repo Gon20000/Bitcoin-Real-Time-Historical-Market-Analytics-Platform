@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import importlib
 import json
 import logging
 import os
 import re
+import sys
 import time
 import zipfile
 from collections.abc import Callable
@@ -18,6 +20,12 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import pendulum
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+adls_storage = importlib.import_module("adls_storage")
 
 logger = logging.getLogger(__name__)
 
@@ -308,10 +316,33 @@ def _extract_verified_csv(
     logger.info("Extraction completed: %s", csv_filename)
 
 
+def _remote_bronze_path(csv_filename: str) -> str:
+    """Build the container-relative ADLS Gen2 path for a Bronze historical CSV."""
+    return f"{adls_storage.get_bronze_prefix()}/{csv_filename}"
+
+
+def upload_bronze_csv_to_adls(
+    csv_path: Path,
+    *,
+    adls_client: Any = None,
+) -> str:
+    """Upload a local Bronze CSV to ADLS Gen2 and prune the staging file unless configured."""
+    client = adls_client if adls_client is not None else adls_storage.get_adls_client()
+    if client is None:
+        return str(csv_path)
+
+    remote_path = _remote_bronze_path(csv_path.name)
+    uri = client.upload_file(csv_path, remote_path)
+    if not adls_storage.should_keep_local_bronze_copy():
+        csv_path.unlink(missing_ok=True)
+    return uri
+
+
 def _cleanup_superseded_daily_csvs(
     csv_filename: str,
     *,
     data_dir: Path = DEFAULT_DATA_DIR,
+    adls_client: Any = None,
 ) -> None:
     """Remove daily CSVs for a month once the consolidated monthly CSV lands."""
     match = MONTHLY_CSV_PATTERN.match(csv_filename)
@@ -323,6 +354,11 @@ def _cleanup_superseded_daily_csvs(
         daily_csv.unlink(missing_ok=True)
         logger.info("Removed superseded daily CSV: %s", daily_csv.name)
 
+    if adls_client is not None:
+        adls_client.delete_matching_prefix(
+            adls_storage.get_bronze_prefix(), month_prefix, ".csv"
+        )
+
 
 def download_archive(
     url: str,
@@ -332,14 +368,56 @@ def download_archive(
     data_dir: Path = DEFAULT_DATA_DIR,
     urlopen_fn: Callable[..., Any] = urlopen,
     max_extracted_bytes: int = MAX_EXTRACTED_BYTES,
+    adls_client: Any = None,
 ) -> None:
     """Download, SHA-256 verify, and atomically extract a Binance Vision CSV."""
     set_group_writable_umask()
     validate_binance_url(url)
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    client = adls_client if adls_client is not None else adls_storage.get_adls_client()
     file_path = data_dir / filename
     csv_file = data_dir / csv_filename
+
+    if client is not None:
+        remote_csv = _remote_bronze_path(csv_filename)
+        if client.file_exists_nonempty(remote_csv):
+            logger.info("Already present in ADLS Gen2: %s", remote_csv)
+            if file_path.exists():
+                file_path.unlink(missing_ok=True)
+                logger.info("Deleted ZIP: %s", filename)
+            if csv_file.exists() and not adls_storage.should_keep_local_bronze_copy():
+                csv_file.unlink(missing_ok=True)
+            _cleanup_superseded_daily_csvs(
+                csv_filename, data_dir=data_dir, adls_client=client
+            )
+            return
+
+        if not (csv_file.exists() and csv_file.stat().st_size > 0):
+            expected_hash = _fetch_expected_checksum(
+                url + ".CHECKSUM",
+                urlopen_fn=urlopen_fn,
+            )
+            if file_path.exists():
+                _verify_existing_zip(file_path, expected_hash)
+            else:
+                _download_verified_zip(
+                    url, file_path, expected_hash, urlopen_fn=urlopen_fn
+                )
+            _extract_verified_csv(
+                file_path,
+                csv_file,
+                csv_filename,
+                max_extracted_bytes=max_extracted_bytes,
+            )
+
+        upload_bronze_csv_to_adls(csv_file, adls_client=client)
+        file_path.unlink(missing_ok=True)
+        logger.info("Deleted ZIP: %s", filename)
+        _cleanup_superseded_daily_csvs(
+            csv_filename, data_dir=data_dir, adls_client=client
+        )
+        return
 
     if csv_file.exists() and csv_file.stat().st_size > 0:
         logger.info("Already extracted: %s", csv_filename)
@@ -403,8 +481,25 @@ def _needs_processing(
     csv_filename: str,
     *,
     data_dir: Path = DEFAULT_DATA_DIR,
+    adls_client: Any = None,
 ) -> bool:
     """Return True if CSV is missing/empty, ZIP is orphaned, or dailies exist."""
+    if adls_client is not None:
+        remote_csv = _remote_bronze_path(csv_filename)
+        if not adls_client.file_exists_nonempty(remote_csv):
+            return True
+        if (data_dir / filename).exists():
+            return True
+        match = MONTHLY_CSV_PATTERN.match(csv_filename)
+        if match:
+            month_prefix = f"{SYMBOL}-{INTERVAL}-{match.group(1)}-"
+            return bool(
+                adls_client.list_matching_prefix(
+                    adls_storage.get_bronze_prefix(), month_prefix, ".csv"
+                )
+            )
+        return False
+
     csv_file = data_dir / csv_filename
     if not (csv_file.exists() and csv_file.stat().st_size > 0):
         return True
@@ -427,6 +522,7 @@ def generate_file_list(
     now_fn: Callable[[str], pendulum.DateTime] = pendulum.now,
     urlopen_fn: Callable[..., Any] = urlopen,
     include_existing: bool = False,
+    adls_client: Any = None,
 ) -> list[dict[str, str]]:
     """Build archive inputs for a date range.
 
@@ -505,6 +601,13 @@ def generate_file_list(
     daily_end = min(end_date, yesterday)
     _append_daily_files(files, daily_start, daily_end)
 
+    client = (
+        None
+        if include_existing
+        else (
+            adls_client if adls_client is not None else adls_storage.get_adls_client()
+        )
+    )
     pending_files = [
         item
         for item in files
@@ -512,6 +615,7 @@ def generate_file_list(
             item["filename"],
             item["csv_filename"],
             data_dir=data_dir,
+            adls_client=client,
         )
     ]
     selected_files = files if include_existing else pending_files
