@@ -48,9 +48,7 @@ Bitcoinoo turns both feeds into **one closed candle per UTC opening second**. Th
 
 ## Architecture
 
-![Bitcoinoo End-to-End Big Data Lakehouse Architecture](docs/architecture_diagrams/02_architecture_diagram.drawio.svg)
-
-*Architecture artifacts: [Editable draw.io source](docs/architecture_diagrams/02_architecture_diagram.drawio) · [Vector SVG](docs/architecture_diagrams/02_architecture_diagram.svg) · [High-res PNG](docs/architecture_diagrams/02_architecture_diagram.png)*
+![Bitcoinoo End-to-End Big Data Lakehouse Architecture](docs/architecture_diagrams/02_architecture_diagram.svg)
 
 Bitcoinoo follows a unified Lambda-to-Lakehouse design: the **Speed layer** streams closed 1-second Binance WebSocket candles through Kafka and Spark Structured Streaming, while the **Batch layer** pulls and SHA-256-verifies Binance Vision historical archives with Airflow and PySpark. Both paths merge into the same Silver Delta Lake table across **local (`./data`)** or **[Azure ADLS Gen2 (`abfss://`)](docs/azure_deployment_guide.md)** storage, feeding Trino, dbt Core + Astronomer Cosmos, dbt MetricFlow, and Power BI.
 
