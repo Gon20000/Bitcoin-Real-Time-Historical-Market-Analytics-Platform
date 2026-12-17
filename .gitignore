@@ -108,3 +108,10 @@ docs/architecture_diagrams/01_star_schema.drawio
 *.drawio
 
 dbt-transformations/.user.yml
+
+# Large Power BI data workbook (commit data-free dashboard/BTC.pbit template instead)
+dashboard/BTC.pbix
+
+# Local Google Drive submission bundle
+submission_package/
+docs/presentation/

@@ -456,6 +456,148 @@ def test_spark_cli_validation_for_modes_and_maintenance(spark_batch_module):
         )
 
 
+def test_spark_write_to_silver_delta_bounds_merge_condition_with_open_time(
+    monkeypatch, spark_batch_module
+):
+    class _StubExpr:
+        def __init__(self, name: str):
+            self.name = name
+
+        def isNotNull(self):
+            return self
+
+        def __and__(self, other):
+            return self
+
+        def alias(self, alias_name: str):
+            return (self.name, alias_name)
+
+    monkeypatch.setattr(
+        spark_batch_module.F, "col", lambda name: _StubExpr(name), raising=False
+    )
+    monkeypatch.setattr(
+        spark_batch_module.F,
+        "min",
+        lambda name: _StubExpr(f"min({name})"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        spark_batch_module.F,
+        "max",
+        lambda name: _StubExpr(f"max({name})"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        spark_batch_module.F,
+        "date_format",
+        lambda expr, fmt: _StubExpr(f"date_format({expr.name},{fmt})"),
+        raising=False,
+    )
+
+    state = {"unpersisted": 0, "merge_calls": [], "executed": 0, "rows": []}
+
+    class _StubQuery:
+        def filter(self, _cond):
+            return self
+
+        def groupBy(self, *cols):
+            assert cols == ("year", "month")
+            return self
+
+        def agg(self, *exprs):
+            assert len(exprs) == 2
+            return self
+
+        def collect(self):
+            return state["rows"]
+
+    class _StubDataFrame(_StubQuery):
+        def __init__(self):
+            self.sparkSession = object()
+
+        def persist(self, _level):
+            return self
+
+        def alias(self, name: str):
+            return f"source:{name}"
+
+        def unpersist(self):
+            state["unpersisted"] += 1
+
+    class _StubMergeBuilder:
+        def whenMatchedUpdateAll(self, condition=None):
+            return self
+
+        def whenNotMatchedInsertAll(self):
+            return self
+
+        def execute(self):
+            state["executed"] += 1
+
+    class _StubTargetTable:
+        def alias(self, name: str):
+            assert name == "target"
+            return self
+
+        def merge(self, source, condition: str):
+            state["merge_calls"].append((source, condition))
+            return _StubMergeBuilder()
+
+    monkeypatch.setattr(
+        spark_batch_module.DeltaTable,
+        "isDeltaTable",
+        staticmethod(lambda s, p: True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        spark_batch_module.DeltaTable,
+        "forPath",
+        staticmethod(lambda s, p: _StubTargetTable()),
+        raising=False,
+    )
+    monkeypatch.setattr(spark_batch_module, "validate_silver_schema", lambda s, p: None)
+
+    df = _StubDataFrame()
+
+    # Empty result skips merge and still unpersists
+    assert (
+        spark_batch_module.write_to_silver_delta(df, "abfss://lake@acct/silver") == []
+    )
+    assert state["merge_calls"] == []
+    assert state["unpersisted"] == 1
+
+    # Non-empty partitions add per-partition UTC open_time bounds to merge_condition
+    state["rows"] = [
+        {
+            "year": 2026,
+            "month": 12,
+            "min_open_time": "2026-12-09 00:00:00.000000",
+            "max_open_time": "2026-12-11 16:48:11.000000",
+        },
+        {
+            "year": 2026,
+            "month": 11,
+            "min_open_time": "2026-11-30 00:00:00.000000",
+            "max_open_time": "2026-11-30 23:59:59.000000",
+        },
+    ]
+    touched = spark_batch_module.write_to_silver_delta(df, "abfss://lake@acct/silver")
+    assert touched == [(2026, 11), (2026, 12)]
+    assert state["executed"] == 1
+    assert state["unpersisted"] == 2
+    _, merge_condition = state["merge_calls"][0]
+    assert (
+        "(target.year = 2026 AND target.month = 11 "
+        "AND target.open_time >= TIMESTAMP '2026-11-30 00:00:00.000000' "
+        "AND target.open_time <= TIMESTAMP '2026-11-30 23:59:59.000000')"
+    ) in merge_condition
+    assert (
+        "(target.year = 2026 AND target.month = 12 "
+        "AND target.open_time >= TIMESTAMP '2026-12-09 00:00:00.000000' "
+        "AND target.open_time <= TIMESTAMP '2026-12-11 16:48:11.000000')"
+    ) in merge_condition
+
+
 def test_daily_dag_vacuum_runs_weekly_or_when_forced(monkeypatch, daily_dag_module):
     sunday = pendulum.datetime(2026, 12, 6, tz="UTC")  # Sunday (weekday == 6)
     thursday = pendulum.datetime(2026, 12, 10, tz="UTC")  # Thursday

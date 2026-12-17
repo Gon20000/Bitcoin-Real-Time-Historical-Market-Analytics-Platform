@@ -50,7 +50,17 @@ Bitcoinoo turns both feeds into **one closed candle per UTC opening second**. Th
 
 ![Bitcoinoo End-to-End Big Data Lakehouse Architecture](docs/architecture_diagrams/02_architecture_diagram.svg)
 
-Bitcoinoo follows a unified Lambda-to-Lakehouse design: the **Speed layer** streams closed 1-second Binance WebSocket candles through Kafka and Spark Structured Streaming, while the **Batch layer** pulls and SHA-256-verifies Binance Vision historical archives with Airflow and PySpark. Both paths merge into the same Silver Delta Lake table across **local (`./data`)** or **[Azure ADLS Gen2 (`abfss://`)](docs/azure_deployment_guide.md)** storage, feeding Trino, dbt, and Power BI. For clickable node inspection, flow filtering, and local/ADLS switching, open the [Interactive Architecture Explorer](docs/architecture_diagrams/interactive_architecture.html).
+Bitcoinoo follows a unified Lambda-to-Lakehouse design: the **Speed layer** streams closed 1-second Binance WebSocket candles through Kafka and Spark Structured Streaming, while the **Batch layer** pulls and SHA-256-verifies Binance Vision historical archives with Airflow and PySpark. Both paths merge into the same Silver Delta Lake table across **local (`./data`)** or **[Azure ADLS Gen2 (`abfss://`)](docs/azure_deployment_guide.md)** storage, feeding Trino, dbt Core + Astronomer Cosmos, dbt MetricFlow, and Power BI.
+
+### Airflow Orchestration & Latest DAGs
+
+- **`daily_btc_batch_and_dbt`** — Orchestrates Binance Vision archive extraction, PySpark Silver Delta `MERGE` + `OPTIMIZE`/`VACUUM`, Trino table registration, and the expanded **Astronomer Cosmos `DbtTaskGroup`** (`dim_date`, `dim_time`, `dim_market_regime`, `stg_binance_klines_1s`, `fct_btc_klines_1s`, `metricflow_time_spine`, and `dbt` data-quality tests).
+
+  ![Airflow daily_btc_batch_and_dbt DAG with Astronomer Cosmos](docs/screenshots/airflow_daily_btc_batch_and_dbt.jpg)
+
+- **`streaming_btc_incremental_and_dbt`** — Runs every minute (`* * * * *`) to verify live Silver Delta readiness, register Silver in Trino, execute incremental `MERGE` into Gold (`700s` lookback + `360s` warm-up carry-over), and validate Gold freshness.
+
+  ![Airflow streaming_btc_incremental_and_dbt 1-Minute Incremental DAG](docs/screenshots/airflow_streaming_btc_incremental_and_dbt.png)
 
 <details>
 <summary><strong>ELT task flow and Airflow orchestration</strong></summary>
@@ -99,13 +109,26 @@ The Silver staging model, `stg_binance_klines_1s`, feeds the Gold fact. Silver s
 
 ## Power BI
 
-| Trades | Buy pressure | Price change | Average RSI |
-| ---: | ---: | ---: | ---: |
-| ~211,000 | 43.75% | −2.46% | 48.08 |
+The redesigned 3-page dark Power BI report (`BitcoinooCryptoDark` theme in the data-free template [BTC.pbit](dashboard/BTC.pbit)) connects directly to the Gold Star Schema with synchronized Date, Hour (UTC), and Volatility Regime slicers and a one-click Reset Filters button.
 
-![Bitcoin market overview in Power BI showing price, trading activity, buy pressure, RSI, and volatility](docs/power-bi-overview.png)
+| Executed Trades | Total Trading Value (USDT) | Base Volume (BTC) | Taker Buy Pressure | Average 14s RSI | Avg 60s Realized Volatility |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 394M | \$151.95bn | 2.28M | 49.52% | 49.88 | 0.00043 |
 
-In this saved view, buy-side takers account for less than half of traded BTC volume while price falls. Use the date, hour, and volatility filters to see whether that relationship persists across intervals. [Power BI report](dashboard/BTC.pbix) · [Power BI template](dashboard/BTC.pbit)
+### Page 1 — Overview
+Spot Price (`$45.47K` close vs `$78.58K` open), Execution Activity (`394M` trades, `0.0058` avg trade size), RSI Status (`49.9 Neutral`), Buy Pressure Ratio gauge (`49.5%`), Hourly Price Trajectory (drillable to Minute), Buy vs. Sell Order Flow, Trades by Volatility Regime donut, 60s Realized Volatility, and 14s RSI Momentum.
+
+![Bitcoinoo Power BI Overview Page](docs/screenshots/powerbi_overview.jpg)
+
+### Page 2 — Price & Volume
+Close vs. Open Price Trajectory (Date → Hour → Minute drill-down), Buy vs. Sell Volume by Imbalance Regime (`Heavy Buying` through `Heavy Selling`), and a Day × Hour (UTC) Trading Activity Heatmap.
+
+![Bitcoinoo Power BI Price and Volume Page](docs/screenshots/powerbi_price_volume.jpg)
+
+### Page 3 — Volatility & Regimes
+14s RSI Momentum with Overbought (`70.0`) and Oversold (`30.0`) bands, 60s Rolling Realized Volatility, Trades by RSI Regime, a Volatility Regime × Spread Category matrix, and a Tail Risk Matrix (`is_volatility_spike` × `extreme_wick_flag`).
+
+![Bitcoinoo Power BI Volatility and Regimes Page](docs/screenshots/powerbi_volatility_regimes.jpg)
 
 ## Run Bitcoinoo
 
@@ -191,13 +214,15 @@ make dbt-test  # SQL data-quality checks against Trino
 - **Orchestration and testing** — Coordinate ingestion, table registration, and dbt transformations with Airflow. Validate data with SQL assertions and pipeline behavior with Python tests.
 - **Analytics delivery** — Use Power BI to explore trading activity, taker imbalance, price momentum, and realized volatility.
 
-## Authors and Contributors
+## Authors
 
-- [@Gon20000](https://github.com/Gon20000)
-- [@sabry1969](https://github.com/sabry1969)
-- [@ahmedmaghrabi28](https://github.com/ahmedmaghrabi28)
-- [@youssef-213](https://github.com/youssef-213)
-- [@ZiaddRedaa](https://github.com/ZiaddRedaa)
+| Member | GitHub |
+| :--- | :--- |
+| **Anas** | [@Gon20000](https://github.com/Gon20000)
+| **Youssef** | [@youssef-213](https://github.com/youssef-213)
+| **Sabry Mahmoud** | [@sabry1969](https://github.com/sabry1969)
+| **Ahmed Maghrabi** | [@ahmedmaghrabi28](https://github.com/ahmedmaghrabi28)
+| **Ziad Reda** | [@ZiaddRedaa](https://github.com/ZiaddRedaa)
 ## License
 
 Bitcoinoo is licensed under the Apache License 2.0. See the repository's [LICENSE](LICENSE) file for the full terms.
